@@ -1,0 +1,382 @@
+"""Curated monitor presets and their deterministic configuration builders."""
+
+from __future__ import annotations
+
+from typing import Any
+
+MAX_LABEL_CHARS = 160
+MAX_STATUS_VALUES = 100
+MAX_PATTERNS = 20
+MAX_PATTERN_CHARS = 512
+
+DEFAULT_PENDING_VALUES = ("pending", "queued", "running", "in_progress")
+DEFAULT_SUCCESS_VALUES = ("completed", "succeeded", "success", "done")
+DEFAULT_FAILED_VALUES = ("failed", "error")
+DEFAULT_CANCELLED_VALUES = ("cancelled", "canceled", "aborted")
+
+
+def monitor_preset_catalog() -> list[dict[str, Any]]:
+    """Return a fresh, JSON-native catalog suitable for MCP discovery."""
+    return [
+        {
+            "name": "yql-query",
+            "tool": "create_yql_monitor",
+            "use_when": "An existing YQL Query Tracker query should wake this task on completion, failure, abort, timeout, or sustained polling degradation.",
+            "required": ["query_id"],
+            "defaults": {"poll_interval_sec": 30},
+        },
+        {
+            "name": "http-json-status",
+            "tool": "create_http_json_monitor",
+            "use_when": "A read-only HTTP endpoint exposes lifecycle state in one JSON field.",
+            "required": ["subject_id", "url"],
+            "defaults": {
+                "status_path": "status",
+                "pending_values": list(DEFAULT_PENDING_VALUES),
+                "success_values": list(DEFAULT_SUCCESS_VALUES),
+                "failed_values": list(DEFAULT_FAILED_VALUES),
+                "cancelled_values": list(DEFAULT_CANCELLED_VALUES),
+                "case_insensitive": True,
+                "poll_interval_sec": 30,
+            },
+        },
+        {
+            "name": "local-log-regex",
+            "tool": "create_log_monitor",
+            "use_when": "A local UTF-8 log should wake this task after an explicit success, failure, cancellation, or anomaly regex matches.",
+            "required": ["subject_id", "file", "at least one pattern list"],
+            "defaults": {"poll_interval_sec": 30},
+        },
+        {
+            "name": "jira-issue",
+            "tool": "create_jira_monitor",
+            "use_when": "A Jira ticket should wake this task on a new comment, status transition, or assignee change (using local allowlisted JIRA_URL / Keychain PAT env vars).",
+            "required": ["issue_key"],
+            "defaults": {
+                "watch_comments": True,
+                "watch_status": True,
+                "watch_assignee": False,
+                "any_status_change": False,
+                "poll_interval_sec": 60,
+            },
+        },
+        {
+            "name": "file-change",
+            "tool": "create_file_monitor",
+            "use_when": "A local file or directory inside the workspace should wake this task when it appears, disappears, reaches a minimum size, or is modified.",
+            "required": ["subject_id", "path"],
+            "defaults": {"mode": "exists", "hash_content": True, "poll_interval_sec": 30},
+        },
+        {
+            "name": "github-pr",
+            "tool": "create_github_pr_monitor",
+            "use_when": "A GitHub Pull Request should wake this task on new reviews, comments, CI check completion, or merge/close (via local authenticated `gh` CLI).",
+            "required": ["repo", "pr_number"],
+            "defaults": {
+                "watch_merge_or_close": True,
+                "watch_reviews": True,
+                "watch_comments": True,
+                "watch_checks": False,
+                "poll_interval_sec": 60,
+            },
+        },
+    ]
+
+
+def _normalize_label(label: str | None, subject_id: str) -> str:
+    selected = subject_id if label is None else label
+    if not isinstance(selected, str) or not selected.strip():
+        raise ValueError("label must be a non-empty string")
+    selected = selected.strip()
+    if len(selected) > MAX_LABEL_CHARS:
+        raise ValueError(f"label must be at most {MAX_LABEL_CHARS} characters")
+    if any(ord(char) < 32 or ord(char) == 127 for char in selected):
+        raise ValueError("label must not contain control characters")
+    return selected
+
+
+def _status_values(
+    name: str, values: list[str] | None, defaults: tuple[str, ...]
+) -> list[str]:
+    selected = list(defaults) if values is None else list(values)
+    if len(selected) > MAX_STATUS_VALUES or not all(
+        isinstance(item, str) and item.strip() for item in selected
+    ):
+        raise ValueError(
+            f"{name} must contain at most {MAX_STATUS_VALUES} non-empty strings"
+        )
+    return selected
+
+
+def build_http_json_config(
+    *,
+    subject_id: str,
+    url: str,
+    status_path: str = "status",
+    pending_values: list[str] | None = None,
+    success_values: list[str] | None = None,
+    failed_values: list[str] | None = None,
+    cancelled_values: list[str] | None = None,
+    anomaly_values: list[str] | None = None,
+    case_insensitive: bool = True,
+    timeout_sec: int = 10,
+    label: str | None = None,
+) -> dict[str, Any]:
+    """Build the built-in HTTP JSON adapter config with safe common defaults."""
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("url must be a non-empty string")
+    if not isinstance(status_path, str) or not status_path.strip():
+        raise ValueError("status_path must be a non-empty dotted path")
+    if not isinstance(case_insensitive, bool):
+        raise ValueError("case_insensitive must be a boolean")
+    if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, int):
+        raise ValueError("timeout_sec must be an integer")
+
+    groups = {
+        "pending_values": _status_values(
+            "pending_values", pending_values, DEFAULT_PENDING_VALUES
+        ),
+        "success_values": _status_values(
+            "success_values", success_values, DEFAULT_SUCCESS_VALUES
+        ),
+        "failed_values": _status_values(
+            "failed_values", failed_values, DEFAULT_FAILED_VALUES
+        ),
+        "cancelled_values": _status_values(
+            "cancelled_values", cancelled_values, DEFAULT_CANCELLED_VALUES
+        ),
+        "anomaly_values": _status_values("anomaly_values", anomaly_values, ()),
+    }
+    seen: dict[str, str] = {}
+    for group_name, values in groups.items():
+        for value in values:
+            key = value.casefold() if case_insensitive else value
+            previous = seen.get(key)
+            if previous is not None and previous != group_name:
+                raise ValueError(
+                    f"status value {value!r} appears in both {previous} and {group_name}"
+                )
+            seen[key] = group_name
+
+    return {
+        "url": url.strip(),
+        "status_path": status_path.strip(),
+        **groups,
+        "case_insensitive": case_insensitive,
+        "timeout_sec": timeout_sec,
+        "label": _normalize_label(label, subject_id),
+    }
+
+
+def _patterns(name: str, values: list[str] | None) -> list[str]:
+    selected = [] if values is None else list(values)
+    if len(selected) > MAX_PATTERNS or not all(
+        isinstance(item, str) and item and len(item) <= MAX_PATTERN_CHARS
+        for item in selected
+    ):
+        raise ValueError(
+            f"{name} must contain at most {MAX_PATTERNS} non-empty regexes of at most {MAX_PATTERN_CHARS} characters"
+        )
+    return selected
+
+
+def build_log_regex_config(
+    *,
+    subject_id: str,
+    file: str,
+    success_patterns: list[str] | None = None,
+    failure_patterns: list[str] | None = None,
+    cancel_patterns: list[str] | None = None,
+    anomaly_patterns: list[str] | None = None,
+    label: str | None = None,
+) -> dict[str, Any]:
+    """Build the built-in incremental log adapter config."""
+    if not isinstance(file, str) or not file.strip():
+        raise ValueError("file must be a non-empty path")
+    groups = {
+        "success_patterns": _patterns("success_patterns", success_patterns),
+        "failure_patterns": _patterns("failure_patterns", failure_patterns),
+        "cancel_patterns": _patterns("cancel_patterns", cancel_patterns),
+        "anomaly_patterns": _patterns("anomaly_patterns", anomaly_patterns),
+    }
+    if not any(groups.values()):
+        raise ValueError("at least one terminal pattern is required")
+    return {
+        "file": file.strip(),
+        **groups,
+        "label": _normalize_label(label, subject_id),
+    }
+
+
+def _string_list(name: str, values: list[str] | None, *, limit: int = 50) -> list[str]:
+    selected = [] if values is None else list(values)
+    if len(selected) > limit or not all(
+        isinstance(item, str) and item.strip() for item in selected
+    ):
+        raise ValueError(f"{name} must contain at most {limit} non-empty strings")
+    return [item.strip() for item in selected]
+
+
+def build_jira_issue_config(
+    *,
+    issue_key: str,
+    base_url: str | None = None,
+    watch_comments: bool = True,
+    watch_status: bool = True,
+    watch_assignee: bool = False,
+    target_statuses: list[str] | None = None,
+    failure_statuses: list[str] | None = None,
+    cancel_statuses: list[str] | None = None,
+    any_status_change: bool = False,
+    ignore_authors: list[str] | None = None,
+    authors: list[str] | None = None,
+    comment_pattern: str | None = None,
+    bypass_proxy: bool = False,
+    timeout_sec: int = 10,
+    label: str | None = None,
+) -> dict[str, Any]:
+    """Build the built-in Jira issue adapter config."""
+    import re
+
+    if not isinstance(issue_key, str) or not re.fullmatch(
+        r"[A-Z][A-Z0-9_]{1,31}-\d{1,10}", issue_key.strip()
+    ):
+        raise ValueError("issue_key must look like PROJECT-123")
+    cleaned_key = issue_key.strip()
+    if base_url is not None:
+        from urllib.parse import urlsplit
+
+        if not isinstance(base_url, str) or not base_url.strip():
+            raise ValueError("base_url must be a non-empty string when provided")
+        parsed = urlsplit(base_url.strip())
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("base_url must be an absolute http(s) URL")
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError("base_url must not contain credentials")
+    for name, flag in (
+        ("watch_comments", watch_comments),
+        ("watch_status", watch_status),
+        ("watch_assignee", watch_assignee),
+        ("any_status_change", any_status_change),
+        ("bypass_proxy", bypass_proxy),
+    ):
+        if not isinstance(flag, bool):
+            raise ValueError(f"{name} must be a boolean")
+    if not (watch_comments or watch_status or watch_assignee):
+        raise ValueError(
+            "at least one of watch_comments, watch_status, or watch_assignee must be true"
+        )
+    if comment_pattern is not None:
+        if (
+            not isinstance(comment_pattern, str)
+            or not comment_pattern
+            or len(comment_pattern) > MAX_PATTERN_CHARS
+        ):
+            raise ValueError(
+                f"comment_pattern must be a non-empty regex of at most {MAX_PATTERN_CHARS} characters"
+            )
+        try:
+            re.compile(comment_pattern)
+        except re.error as exc:
+            raise ValueError(f"invalid comment_pattern regex: {exc}") from exc
+    if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, int) or not 1 <= timeout_sec <= 15:
+        raise ValueError("timeout_sec must be an integer between 1 and 15")
+    config: dict[str, Any] = {
+        "issue_key": cleaned_key,
+        "watch_comments": watch_comments,
+        "watch_status": watch_status,
+        "watch_assignee": watch_assignee,
+        "target_statuses": _string_list("target_statuses", target_statuses),
+        "failure_statuses": _string_list("failure_statuses", failure_statuses),
+        "cancel_statuses": _string_list("cancel_statuses", cancel_statuses),
+        "any_status_change": any_status_change,
+        "ignore_authors": _string_list("ignore_authors", ignore_authors),
+        "authors": _string_list("authors", authors),
+        "bypass_proxy": bypass_proxy,
+        "timeout_sec": timeout_sec,
+        "label": _normalize_label(label, cleaned_key),
+    }
+    if base_url is not None:
+        config["base_url"] = base_url.strip()
+    if comment_pattern is not None:
+        config["comment_pattern"] = comment_pattern
+    return config
+
+
+def build_file_change_config(
+    *,
+    subject_id: str,
+    path: str,
+    mode: str = "exists",
+    min_bytes: int | None = None,
+    hash_content: bool = True,
+    label: str | None = None,
+) -> dict[str, Any]:
+    """Build the built-in local file/path change adapter config."""
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("path must be a non-empty string")
+    if mode not in {"exists", "missing", "modified", "size_at_least"}:
+        raise ValueError("mode must be one of exists, missing, modified, size_at_least")
+    if not isinstance(hash_content, bool):
+        raise ValueError("hash_content must be a boolean")
+    config: dict[str, Any] = {
+        "path": path.strip(),
+        "mode": mode,
+        "hash_content": hash_content,
+        "label": _normalize_label(label, subject_id),
+    }
+    if mode == "size_at_least":
+        if isinstance(min_bytes, bool) or not isinstance(min_bytes, int) or min_bytes < 0:
+            raise ValueError("min_bytes must be a non-negative integer for size_at_least mode")
+        config["min_bytes"] = min_bytes
+    return config
+
+
+def build_github_pr_config(
+    *,
+    repo: str,
+    pr_number: int,
+    watch_merge_or_close: bool = True,
+    watch_reviews: bool = True,
+    watch_comments: bool = True,
+    watch_checks: bool = False,
+    ignore_authors: list[str] | None = None,
+    timeout_sec: int = 12,
+    label: str | None = None,
+) -> dict[str, Any]:
+    """Build the built-in GitHub PR adapter config."""
+    import re
+
+    if not isinstance(repo, str) or not re.fullmatch(
+        r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo.strip()
+    ):
+        raise ValueError("repo must be in owner/name format")
+    owner, name = repo.strip().split("/", 1)
+    if owner in {".", ".."} or name in {".", ".."}:
+        raise ValueError("repo owner and name cannot be '.' or '..'")
+    if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number <= 0:
+        raise ValueError("pr_number must be a positive integer")
+    for name, flag in (
+        ("watch_merge_or_close", watch_merge_or_close),
+        ("watch_reviews", watch_reviews),
+        ("watch_comments", watch_comments),
+        ("watch_checks", watch_checks),
+    ):
+        if not isinstance(flag, bool):
+            raise ValueError(f"{name} must be a boolean")
+    if not (watch_merge_or_close or watch_reviews or watch_comments or watch_checks):
+        raise ValueError("at least one watch_* flag must be true")
+    if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, int) or not 1 <= timeout_sec <= 15:
+        raise ValueError("timeout_sec must be an integer between 1 and 15")
+    cleaned_repo = repo.strip()
+    return {
+        "repo": cleaned_repo,
+        "pr_number": pr_number,
+        "watch_merge_or_close": watch_merge_or_close,
+        "watch_reviews": watch_reviews,
+        "watch_comments": watch_comments,
+        "watch_checks": watch_checks,
+        "ignore_authors": _string_list("ignore_authors", ignore_authors),
+        "timeout_sec": timeout_sec,
+        "label": _normalize_label(label, f"{cleaned_repo}#{pr_number}"),
+    }

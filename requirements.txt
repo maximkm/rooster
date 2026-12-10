@@ -1,0 +1,4 @@
+fastmcp==3.4.4
+platformdirs==4.10.0
+temporalio==1.30.0
+tomlkit==0.14.0
