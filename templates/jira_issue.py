@@ -12,7 +12,7 @@ import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import quote, urlsplit, urlunsplit
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 MAX_BODY_BYTES = 2 * 1024 * 1024
 MAX_LABEL_CHARS = 160
@@ -210,23 +210,50 @@ def _author_display(author: object) -> str:
     return "unknown"
 
 
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ARG002
+        fail(f"refusing to follow HTTP {code} redirect for Jira API request")
+
+
+def _allowed_token_hosts() -> set[str]:
+    hosts: set[str] = set()
+    env_url = (os.environ.get("JIRA_URL") or "").strip()
+    if env_url:
+        parsed = urlsplit(env_url)
+        if parsed.hostname:
+            hosts.add(parsed.hostname.lower())
+    raw_allowed = os.environ.get("ROOSTER_JIRA_ALLOWED_HOSTS", "")
+    for item in raw_allowed.split(","):
+        host = item.strip().lower()
+        if host:
+            hosts.add(host)
+    return hosts
+
+
 def _fetch_issue(base_url: str, issue_key: str, config: dict) -> dict:
     from urllib.request import HTTPSHandler
 
     api_url = f"{base_url}/rest/api/2/issue/{quote(issue_key, safe='')}?fields=status,assignee,summary,comment,resolution"
     parsed_api = urlsplit(api_url)
+    host = (parsed_api.hostname or "").lower()
     headers = {
         "Accept": "application/json",
         "User-Agent": "rooster-adapter/v1",
     }
     token = _resolve_token(config)
     if token:
-        if parsed_api.scheme != "https" and (parsed_api.hostname or "").lower() not in LOOPBACK_HOSTS:
+        if parsed_api.scheme != "https" and host not in LOOPBACK_HOSTS:
             fail("refusing to send Jira bearer token over plaintext non-loopback HTTP")
+        allowed_hosts = _allowed_token_hosts()
+        if host not in allowed_hosts and not (not allowed_hosts and host in LOOPBACK_HOSTS):
+            fail(
+                "refusing to send Jira bearer token to non-allowlisted host "
+                f"{host!r}; set JIRA_URL or ROOSTER_JIRA_ALLOWED_HOSTS"
+            )
         headers["Authorization"] = f"Bearer {token}"
     request = Request(api_url, headers=headers, method="GET")
     context = _ssl_context(config)
-    handlers: list[object] = [HTTPSHandler(context=context)]
+    handlers: list[object] = [_NoRedirectHandler(), HTTPSHandler(context=context)]
     if config.get("bypass_proxy", False):
         handlers.append(ProxyHandler({}))
     opener = build_opener(*handlers)

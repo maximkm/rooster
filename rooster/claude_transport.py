@@ -26,6 +26,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -142,13 +143,19 @@ def batch_key(batch: WakeBatch) -> str:
 
 
 def _atomic_json(file_path: Path, payload: dict[str, Any]) -> None:
-    temporary = file_path.with_name(f".{file_path.name}.{os.getpid()}.tmp")
-    fd = os.open(temporary, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        json.dump(payload, stream, ensure_ascii=False, sort_keys=True)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, file_path)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{file_path.name}.", suffix=".tmp", dir=file_path.parent
+    )
+    os.chmod(tmp_name, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, ensure_ascii=False, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_name, file_path)
+    except Exception:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
 
 
 # Transcript evidence ---------------------------------------------------------
@@ -211,14 +218,23 @@ def transcript_confirms_markers(
 
 def _requeue_orphaned_claims(paths: SessionPaths, key: str) -> None:
     """A waiter that died between claim and ack leaves an undelivered batch."""
-    if _lock_is_held(paths.waiter_lock):
-        return
-    orphan = paths.claimed / f"{key}.waiter"
-    if orphan.exists() and not (paths.acks / f"{key}.json").exists():
+    lock_fd = os.open(paths.waiter_lock, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
         try:
-            os.replace(orphan, paths.inbox / f"{key}.json")
-        except FileNotFoundError:
-            pass
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        try:
+            orphan = paths.claimed / f"{key}.waiter"
+            if orphan.exists() and not (paths.acks / f"{key}.json").exists():
+                try:
+                    os.replace(orphan, paths.inbox / f"{key}.json")
+                except FileNotFoundError:
+                    pass
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(lock_fd)
 
 
 def deliver_claude_batch(
@@ -505,9 +521,14 @@ def run_waiter(
 
 def _claim_inbox(paths: SessionPaths) -> list[tuple[str, Path, dict[str, Any]]]:
     claimed = []
-    for inbox_file in sorted(
-        paths.inbox.glob("*.json"), key=lambda p: p.stat().st_mtime
-    ):
+
+    def _mtime(path: Path) -> float:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    for inbox_file in sorted(paths.inbox.glob("*.json"), key=_mtime):
         key = inbox_file.stem
         target = paths.claimed / f"{key}.waiter"
         try:

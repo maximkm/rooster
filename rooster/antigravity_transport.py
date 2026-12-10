@@ -167,9 +167,6 @@ def deliver_antigravity_batch(
         )
 
     waiter_armed = _lock_is_held(paths.waiter_lock)
-    if not waiter_armed:
-        _requeue_orphaned_claims(paths)
-
     inbox_file = paths.inbox / f"{key}.json"
     claimed_file = paths.claimed / f"{key}.waiter"
     if not inbox_file.exists() and not claimed_file.exists():
@@ -200,7 +197,6 @@ def deliver_antigravity_batch(
                 "Antigravity background waiter flushed the event batch",
             )
         if not _lock_is_held(paths.waiter_lock):
-            _requeue_orphaned_claims(paths)
             break
         time.sleep(0.1)
 

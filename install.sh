@@ -99,24 +99,50 @@ printf "\n%s%sRooster%s %s— zero-turn wake-ups for AI coding agents%s\n\n" "$A
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS:$PATH"
 
 # 2. Find Python 3.11+
-find_python() {
-  local candidate ver major minor
-  for candidate in python3.13 python3.12 python3.11 python3 /opt/homebrew/bin/python3 /usr/local/bin/python3; do
-    if command -v "$candidate" >/dev/null 2>&1; then
-      ver=$("$candidate" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || true)
-      major="${ver%%.*}"
-      minor="${ver#*.}"
-      if [[ -n "$major" && "$major" -ge 3 && "$minor" -ge 11 ]]; then
+_check_python() {
+  local candidate="$1" ver major minor
+  if [[ -x "$candidate" ]] || command -v "$candidate" >/dev/null 2>&1; then
+    ver=$("$candidate" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || true)
+    major="${ver%%.*}"
+    minor="${ver#*.}"
+    if [[ -n "$major" && "$major" -ge 3 && "$minor" -ge 11 ]]; then
+      if [[ -x "$candidate" ]]; then
+        printf '%s\n' "$candidate"
+      else
         command -v "$candidate"
-        return 0
       fi
+      return 0
     fi
+  fi
+  return 1
+}
+
+find_python() {
+  local candidate
+  if [[ -n "${ROOSTER_PYTHON:-}" ]]; then
+    _check_python "$ROOSTER_PYTHON" && return 0
+  fi
+  for candidate in \
+    python3.14 python3.13 python3.12 python3.11 python3 \
+    /opt/homebrew/bin/python3 /usr/local/bin/python3 \
+    /opt/homebrew/opt/python@3.13/bin/python3.13 \
+    /opt/homebrew/opt/python@3.12/bin/python3.12 \
+    /opt/homebrew/opt/python@3.11/bin/python3.11 \
+    "$HOME/.pyenv/shims/python3"; do
+    _check_python "$candidate" && return 0
+  done
+  if command -v uv >/dev/null 2>&1; then
+    candidate="$(uv python find '>=3.11' 2>/dev/null || true)"
+    [[ -n "$candidate" ]] && _check_python "$candidate" && return 0
+  fi
+  for candidate in "$HOME"/.local/share/uv/python/cpython-3.1*/bin/python3; do
+    [[ -x "$candidate" ]] && _check_python "$candidate" && return 0
   done
   return 1
 }
 
 PYTHON_BIN="$(find_python || true)"
-[[ -n "$PYTHON_BIN" ]] || die "Python 3.11+ is required. Install with: brew install python@3.12"
+[[ -n "$PYTHON_BIN" ]] || die "Python 3.11+ is required. Install with: brew install python@3.12 (or set ROOSTER_PYTHON=/path/to/python3.12)"
 success "Python: $($PYTHON_BIN --version) ($PYTHON_BIN)"
 
 # 3. Ensure Temporal CLI
@@ -135,8 +161,10 @@ HAS_ANTIGRAVITY=false
 HAS_CODEX=false
 HAS_CLAUDE=false
 [[ -d "$HOME/.gemini" || -d "/Applications/Antigravity.app" ]] && HAS_ANTIGRAVITY=true
-[[ -d "$HOME/.codex" || -d "/Applications/ChatGPT.app" ]] && HAS_CODEX=true
-[[ -d "$HOME/.claude" ]] || command -v claude >/dev/null 2>&1 && HAS_CLAUDE=true
+command -v codex >/dev/null 2>&1 && HAS_CODEX=true
+if [[ -d "$HOME/.claude" ]] || command -v claude >/dev/null 2>&1; then
+  HAS_CLAUDE=true
+fi
 
 USE_ANTIGRAVITY=false
 USE_CODEX=false
@@ -153,13 +181,12 @@ if [[ -n "$AGENTS_ARG" ]]; then
       *) die "Unknown agent '$part'. Choose from: antigravity, codex, claude" ;;
     esac
   done
-elif [[ "$SELECT_ALL" == "true" || ! -r /dev/tty ]]; then
+elif [[ "$SELECT_ALL" == "true" || ! -t 1 || ! -r /dev/tty ]]; then
   USE_ANTIGRAVITY="$HAS_ANTIGRAVITY"
   USE_CODEX="$HAS_CODEX"
   USE_CLAUDE="$HAS_CLAUDE"
   if [[ "$USE_ANTIGRAVITY" == "false" && "$USE_CODEX" == "false" && "$USE_CLAUDE" == "false" ]]; then
     USE_ANTIGRAVITY=true
-    USE_CODEX=true
   fi
 else
   printf "%sWhich AI coding agents would you like to connect?%s\n" "$BOLD" "$RESET"
@@ -176,7 +203,6 @@ else
     USE_CLAUDE="$HAS_CLAUDE"
     if [[ "$USE_ANTIGRAVITY" == "false" && "$USE_CODEX" == "false" && "$USE_CLAUDE" == "false" ]]; then
       USE_ANTIGRAVITY=true
-      USE_CODEX=true
     fi
   else
     [[ "$CHOICE" == *1* || "$CHOICE" == *antigravity* || "$CHOICE" == *gemini* ]] && USE_ANTIGRAVITY=true
@@ -196,28 +222,43 @@ if [[ -n "$LOCAL_DIR" ]]; then
 else
   info "Downloading Rooster ($REPO @ $REF)..."
   TARBALL="$TMP_DIR/rooster.tar.gz"
-  curl -fsSL "https://github.com/$REPO/archive/refs/heads/$REF.tar.gz" -o "$TARBALL" \
-    || die "Failed to download https://github.com/$REPO/archive/refs/heads/$REF.tar.gz"
+  curl -fsSL "https://github.com/$REPO/archive/$REF.tar.gz" -o "$TARBALL" \
+    || die "Failed to download https://github.com/$REPO/archive/$REF.tar.gz"
   mkdir -p "$TMP_DIR/src"
   tar -xzf "$TARBALL" -C "$TMP_DIR/src" --strip-components=1
   SRC_DIR="$TMP_DIR/src"
 fi
 
 # 6. Build isolated bootstrap venv & install immutable release
-info "Building isolated bootstrap environment..."
+info "Building isolated bootstrap environment (this takes ~20-40s on first run)..."
 "$PYTHON_BIN" -m venv "$TMP_DIR/venv"
-"$TMP_DIR/venv/bin/pip" install -q -r "$SRC_DIR/requirements.lock.txt"
-"$TMP_DIR/venv/bin/pip" install -q --no-deps "$SRC_DIR"
+"$TMP_DIR/venv/bin/python" -m pip install -q -r "$SRC_DIR/requirements.lock.txt"
+"$TMP_DIR/venv/bin/python" -m pip install -q --no-deps "$SRC_DIR"
 
 info "Installing immutable Rooster release & Temporal launchd services..."
-"$TMP_DIR/venv/bin/rooster" install --source-root "$SRC_DIR" >/dev/null
+INSTALL_FLAGS=(--source-root "$SRC_DIR")
+if [[ "$USE_CODEX" != "true" ]]; then
+  INSTALL_FLAGS+=(--no-codex)
+fi
+"$TMP_DIR/venv/bin/python" -m rooster.cli install "${INSTALL_FLAGS[@]}" >/dev/null
 success "Core release & Temporal backend installed"
+
+# Optional PATH convenience symlink in ~/.local/bin
+if [[ -d "$HOME/.local/bin" && -w "$HOME/.local/bin" ]]; then
+  if [[ ! -e "$HOME/.local/bin/rooster" || -L "$HOME/.local/bin/rooster" ]]; then
+    ln -sf "$LAUNCHER" "$HOME/.local/bin/rooster"
+    success "Linked $HOME/.local/bin/rooster -> $LAUNCHER"
+  fi
+fi
 
 # 7. Register selected hosts
 if [[ "$USE_ANTIGRAVITY" == "true" ]]; then
   info "Connecting Antigravity (Gemini)..."
-  "$LAUNCHER" install-antigravity >/dev/null
-  success "Antigravity connected (~/.gemini/config/mcp_config.json + ~/.agents/skills/rooster)"
+  if AGY_ERR=$("$LAUNCHER" install-antigravity 2>&1 >/dev/null); then
+    success "Antigravity connected (~/.gemini/config/mcp_config.json + ~/.agents/skills/rooster)"
+  else
+    warn "Antigravity registration failed: $AGY_ERR"
+  fi
 fi
 
 if [[ "$USE_CODEX" == "true" ]]; then
@@ -226,10 +267,10 @@ fi
 
 if [[ "$USE_CLAUDE" == "true" ]]; then
   info "Connecting Claude Code..."
-  if "$LAUNCHER" install-claude >/dev/null 2>&1; then
+  if CLAUDE_ERR=$("$LAUNCHER" install-claude 2>&1 >/dev/null); then
     success "Claude Code connected (~/.claude.json + ~/.claude/skills/rooster)"
   else
-    warn "Claude Code CLI not ready — run '\"$LAUNCHER\" install-claude' once 'claude' is in PATH"
+    warn "Claude Code registration skipped: ${CLAUDE_ERR:-run '\"$LAUNCHER\" install-claude' once 'claude' is in PATH}"
   fi
 fi
 

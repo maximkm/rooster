@@ -6,9 +6,11 @@ import re
 from typing import Any
 
 REDACTION_PATTERNS = (
-    re.compile(r"(?i)(authorization\s*[:=]\s*)([^\s,;]+)"),
-    re.compile(r"(?i)((?:token|secret|password|api[_-]?key)\s*[:=]\s*)([^\s,;]+)"),
     re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/-]+"),
+    re.compile(r"""(?i)(["']?authorization["']?\s*[:=]\s*["']?)([^\s,;"']+)"""),
+    re.compile(
+        r"""(?i)(["']?(?:token|secret|password|api[_-]?key)["']?\s*[:=]\s*["']?)([^\s,;"']+)"""
+    ),
 )
 
 

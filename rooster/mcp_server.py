@@ -39,11 +39,14 @@ from .ids import (
 )
 from .models import MonitorSpec, ObserveRequest
 from .presets import (
+    build_endpoint_ready_config,
     build_file_change_config,
+    build_github_actions_config,
     build_github_pr_config,
     build_http_json_config,
     build_jira_issue_config,
     build_log_regex_config,
+    build_process_exit_config,
     monitor_preset_catalog,
 )
 from .process import run_capped_process
@@ -231,8 +234,11 @@ def _runtime_snapshot(
     }
 
 
-def _wake_transport_snapshot(settings: Settings) -> dict[str, Any]:
-    thread_id = _caller_thread_id()
+def _wake_transport_snapshot(
+    settings: Settings, thread_id: str | None = None
+) -> dict[str, Any]:
+    if thread_id is None:
+        thread_id = _caller_thread_id()
     session_id = claude_session_id(thread_id) if thread_id else None
     if session_id is not None:
         return transport_snapshot(session_id, settings)
@@ -250,8 +256,7 @@ def _wake_transport_snapshot(settings: Settings) -> dict[str, Any]:
         codex_version = result.stdout.decode("utf-8", errors="replace").strip()
     except OSError as exc:
         codex_version = redact_text(exc)
-    probe_thread_id = _caller_thread_id()
-    desktop_probe = probe_desktop_ipc(settings, probe_thread_id)
+    desktop_probe = probe_desktop_ipc(settings, thread_id)
     desktop_owner_ready = (
         desktop_probe.owner_present is True and desktop_probe.queue_state_ready
     )
@@ -389,14 +394,18 @@ async def _owned_state(client: Any, monitor_id: str):
 async def monitor_context() -> dict[str, Any]:
     """Return current task identity, workspace, and durable backend readiness."""
     settings = Settings.from_env()
-    status = await asyncio.to_thread(inspect_backend, settings)
+    thread_id = _caller_thread_id()
+    status, transport = await asyncio.gather(
+        asyncio.to_thread(inspect_backend, settings),
+        asyncio.to_thread(_wake_transport_snapshot, settings, thread_id),
+    )
     return {
         "runtime": _runtime_snapshot(settings),
-        "thread_id": _caller_thread_id(),
+        "thread_id": thread_id,
         "workspace_cwd": str(Path.cwd().resolve()),
         "permission_profile": os.environ.get("CODEX_PERMISSION_PROFILE"),
         "backend": status.to_dict(),
-        "wake_transport": _wake_transport_snapshot(settings),
+        "wake_transport": transport,
     }
 
 
@@ -690,6 +699,119 @@ async def create_github_pr_monitor(
 
 
 @mcp.tool(annotations=CONTROL)
+async def create_github_actions_monitor(
+    repo: str,
+    run_id: int | None = None,
+    branch: str | None = None,
+    workflow: str | None = None,
+    timeout_sec: int = 12,
+    label: str | None = None,
+    poll_interval_sec: int = 30,
+    deadline_at: str | None = None,
+    generation: int = 1,
+    target_thread_id: str | None = None,
+) -> dict[str, Any]:
+    """Preset: watch a GitHub Actions workflow run until completion, failure, or cancellation."""
+    try:
+        config = build_github_actions_config(
+            repo=repo,
+            run_id=run_id,
+            branch=branch,
+            workflow=workflow,
+            timeout_sec=timeout_sec,
+            label=label,
+        )
+    except ValueError as exc:
+        _fail(str(exc))
+    subject = (
+        f"{repo.strip()}#run-{run_id}"
+        if run_id is not None
+        else f"{repo.strip()}:{workflow or branch}"
+    )
+    return await _create_json_monitor(
+        adapter_name="github-actions",
+        subject_id=subject,
+        config=config,
+        poll_interval_sec=poll_interval_sec,
+        deadline_at=deadline_at,
+        generation=generation,
+        target_thread_id=target_thread_id,
+    )
+
+
+@mcp.tool(annotations=CONTROL)
+async def create_process_monitor(
+    subject_id: str,
+    pid: int,
+    exit_code_file: str | None = None,
+    log_file: str | None = None,
+    expected_start_time: str | None = None,
+    label: str | None = None,
+    poll_interval_sec: int = 15,
+    deadline_at: str | None = None,
+    generation: int = 1,
+    target_thread_id: str | None = None,
+) -> dict[str, Any]:
+    """Preset: watch a local OS PID until it exits (with PID-reuse protection and optional log tail)."""
+    try:
+        config = build_process_exit_config(
+            subject_id=subject_id,
+            pid=pid,
+            exit_code_file=exit_code_file,
+            log_file=log_file,
+            expected_start_time=expected_start_time,
+            label=label,
+        )
+    except ValueError as exc:
+        _fail(str(exc))
+    return await _create_json_monitor(
+        adapter_name="process-exit",
+        subject_id=subject_id,
+        config=config,
+        poll_interval_sec=poll_interval_sec,
+        deadline_at=deadline_at,
+        generation=generation,
+        target_thread_id=target_thread_id,
+    )
+
+
+@mcp.tool(annotations=CONTROL)
+async def create_endpoint_monitor(
+    subject_id: str,
+    target: str,
+    expected_status: list[int] | None = None,
+    body_regex: str | None = None,
+    timeout_sec: int = 5,
+    label: str | None = None,
+    poll_interval_sec: int = 15,
+    deadline_at: str | None = None,
+    generation: int = 1,
+    target_thread_id: str | None = None,
+) -> dict[str, Any]:
+    """Preset: wait for a TCP port (host:port) or HTTP(S) health endpoint to become ready."""
+    try:
+        config = build_endpoint_ready_config(
+            subject_id=subject_id,
+            target=target,
+            expected_status=expected_status,
+            body_regex=body_regex,
+            timeout_sec=timeout_sec,
+            label=label,
+        )
+    except ValueError as exc:
+        _fail(str(exc))
+    return await _create_json_monitor(
+        adapter_name="endpoint-ready",
+        subject_id=subject_id,
+        config=config,
+        poll_interval_sec=poll_interval_sec,
+        deadline_at=deadline_at,
+        generation=generation,
+        target_thread_id=target_thread_id,
+    )
+
+
+@mcp.tool(annotations=CONTROL)
 async def create_json_monitor(
     adapter_name: str,
     subject_id: str,
@@ -781,30 +903,30 @@ async def retry_wake(event_id: str) -> dict[str, Any]:
 async def doctor() -> dict[str, Any]:
     """Diagnose setup, Temporal, worker heartbeat, Codex/YT binaries, and task context."""
     settings = Settings.from_env()
-    status = await asyncio.to_thread(inspect_backend, settings)
+    thread_id = _caller_thread_id()
+    status, heartbeat_age, transport = await asyncio.gather(
+        asyncio.to_thread(inspect_backend, settings),
+        asyncio.to_thread(worker_heartbeat_age, settings),
+        asyncio.to_thread(_wake_transport_snapshot, settings, thread_id),
+    )
     return {
         "version": __version__,
         "runtime": _runtime_snapshot(settings),
         "backend": status.to_dict(),
-        "thread_id_present": bool(_caller_thread_id()),
+        "thread_id_present": bool(thread_id),
         "permission_profile_present": bool(os.environ.get("CODEX_PERMISSION_PROFILE")),
         "workspace_exists": Path.cwd().exists(),
         "codex_bin": settings.codex_bin,
         "yt_bin": settings.yt_bin,
         "adapter_registry_exists": settings.registry_file.exists(),
-        "worker_heartbeat_age_sec": worker_heartbeat_age(settings),
-        "wake_transport": _wake_transport_snapshot(settings),
+        "worker_heartbeat_age_sec": heartbeat_age,
+        "wake_transport": transport,
         "checked_at": datetime.now(timezone.utc).isoformat(),
     }
 
 
 def main() -> None:
-    global _startup_status
-    try:
-        _startup_status = ensure_backend(Settings.from_env())
-    except Exception:
-        _startup_status = None
-    mcp.run()
+    mcp.run(show_banner=False)
 
 
 if __name__ == "__main__":

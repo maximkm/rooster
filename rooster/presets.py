@@ -19,11 +19,65 @@ def monitor_preset_catalog() -> list[dict[str, Any]]:
     """Return a fresh, JSON-native catalog suitable for MCP discovery."""
     return [
         {
-            "name": "yql-query",
-            "tool": "create_yql_monitor",
-            "use_when": "An existing YQL Query Tracker query should wake this task on completion, failure, abort, timeout, or sustained polling degradation.",
-            "required": ["query_id"],
+            "name": "github-actions",
+            "tool": "create_github_actions_monitor",
+            "use_when": "A GitHub Actions CI/CD workflow run should wake this task on completion, failure (with failed job/step names), or cancellation (via authenticated `gh` CLI).",
+            "required": ["repo", "run_id or branch or workflow"],
             "defaults": {"poll_interval_sec": 30},
+        },
+        {
+            "name": "github-pr",
+            "tool": "create_github_pr_monitor",
+            "use_when": "A GitHub Pull Request should wake this task on new reviews, comments, CI check completion, or merge/close (via local authenticated `gh` CLI).",
+            "required": ["repo", "pr_number"],
+            "defaults": {
+                "watch_merge_or_close": True,
+                "watch_reviews": True,
+                "watch_comments": True,
+                "watch_checks": False,
+                "poll_interval_sec": 60,
+            },
+        },
+        {
+            "name": "jira-issue",
+            "tool": "create_jira_monitor",
+            "use_when": "A Jira ticket should wake this task on a new comment, status transition, or assignee change (using local allowlisted JIRA_URL / Keychain PAT env vars).",
+            "required": ["issue_key"],
+            "defaults": {
+                "watch_comments": True,
+                "watch_status": True,
+                "watch_assignee": False,
+                "any_status_change": False,
+                "poll_interval_sec": 60,
+            },
+        },
+        {
+            "name": "process-exit",
+            "tool": "create_process_monitor",
+            "use_when": "A local background PID (build, training run, migration) should wake this task when it exits, with PID-reuse protection and optional exit_code_file / log_file tail.",
+            "required": ["subject_id", "pid"],
+            "defaults": {"poll_interval_sec": 15},
+        },
+        {
+            "name": "endpoint-ready",
+            "tool": "create_endpoint_monitor",
+            "use_when": "A TCP port (e.g. localhost:5432) or HTTP(S) health URL should wake this task once it accepts connections or returns an expected status code.",
+            "required": ["subject_id", "target"],
+            "defaults": {"expected_status": [200], "poll_interval_sec": 15},
+        },
+        {
+            "name": "local-log-regex",
+            "tool": "create_log_monitor",
+            "use_when": "A local UTF-8 log should wake this task after an explicit success, failure, cancellation, or anomaly regex matches.",
+            "required": ["subject_id", "file", "at least one pattern list"],
+            "defaults": {"poll_interval_sec": 30},
+        },
+        {
+            "name": "file-change",
+            "tool": "create_file_monitor",
+            "use_when": "A local file or directory inside the workspace should wake this task when it appears, disappears, reaches a minimum size, or is modified.",
+            "required": ["subject_id", "path"],
+            "defaults": {"mode": "exists", "hash_content": True, "poll_interval_sec": 30},
         },
         {
             "name": "http-json-status",
@@ -41,44 +95,11 @@ def monitor_preset_catalog() -> list[dict[str, Any]]:
             },
         },
         {
-            "name": "local-log-regex",
-            "tool": "create_log_monitor",
-            "use_when": "A local UTF-8 log should wake this task after an explicit success, failure, cancellation, or anomaly regex matches.",
-            "required": ["subject_id", "file", "at least one pattern list"],
+            "name": "yql-query",
+            "tool": "create_yql_monitor",
+            "use_when": "An existing YQL Query Tracker query should wake this task on completion, failure, abort, timeout, or sustained polling degradation.",
+            "required": ["query_id"],
             "defaults": {"poll_interval_sec": 30},
-        },
-        {
-            "name": "jira-issue",
-            "tool": "create_jira_monitor",
-            "use_when": "A Jira ticket should wake this task on a new comment, status transition, or assignee change (using local allowlisted JIRA_URL / Keychain PAT env vars).",
-            "required": ["issue_key"],
-            "defaults": {
-                "watch_comments": True,
-                "watch_status": True,
-                "watch_assignee": False,
-                "any_status_change": False,
-                "poll_interval_sec": 60,
-            },
-        },
-        {
-            "name": "file-change",
-            "tool": "create_file_monitor",
-            "use_when": "A local file or directory inside the workspace should wake this task when it appears, disappears, reaches a minimum size, or is modified.",
-            "required": ["subject_id", "path"],
-            "defaults": {"mode": "exists", "hash_content": True, "poll_interval_sec": 30},
-        },
-        {
-            "name": "github-pr",
-            "tool": "create_github_pr_monitor",
-            "use_when": "A GitHub Pull Request should wake this task on new reviews, comments, CI check completion, or merge/close (via local authenticated `gh` CLI).",
-            "required": ["repo", "pr_number"],
-            "defaults": {
-                "watch_merge_or_close": True,
-                "watch_reviews": True,
-                "watch_comments": True,
-                "watch_checks": False,
-                "poll_interval_sec": 60,
-            },
         },
     ]
 
@@ -380,3 +401,142 @@ def build_github_pr_config(
         "timeout_sec": timeout_sec,
         "label": _normalize_label(label, f"{cleaned_repo}#{pr_number}"),
     }
+
+
+def build_github_actions_config(
+    *,
+    repo: str,
+    run_id: int | None = None,
+    branch: str | None = None,
+    workflow: str | None = None,
+    timeout_sec: int = 12,
+    label: str | None = None,
+) -> dict[str, Any]:
+    """Build the built-in GitHub Actions workflow run adapter config."""
+    import re
+
+    if not isinstance(repo, str) or not re.fullmatch(
+        r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo.strip()
+    ):
+        raise ValueError("repo must be in owner/name format")
+    owner, name = repo.strip().split("/", 1)
+    if owner in {".", ".."} or name in {".", ".."}:
+        raise ValueError("repo owner and name cannot be '.' or '..'")
+    if run_id is not None and (
+        isinstance(run_id, bool) or not isinstance(run_id, int) or run_id <= 0
+    ):
+        raise ValueError("run_id must be a positive integer")
+    for field_name, val in (("branch", branch), ("workflow", workflow)):
+        if val is not None and (
+            not isinstance(val, str)
+            or not val.strip()
+            or len(val) > 200
+            or val.strip().startswith("-")
+        ):
+            raise ValueError(f"{field_name} must be a safe non-empty string")
+    if run_id is None and not (branch and branch.strip()) and not (workflow and workflow.strip()):
+        raise ValueError("at least one of run_id, branch, or workflow is required")
+    if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, int) or not 1 <= timeout_sec <= 15:
+        raise ValueError("timeout_sec must be an integer between 1 and 15")
+    cleaned_repo = repo.strip()
+    default_label = (
+        f"{cleaned_repo}#{run_id}"
+        if run_id is not None
+        else f"{cleaned_repo} ({workflow or branch})"
+    )
+    config: dict[str, Any] = {
+        "repo": cleaned_repo,
+        "timeout_sec": timeout_sec,
+        "label": _normalize_label(label, default_label),
+    }
+    if run_id is not None:
+        config["run_id"] = run_id
+    if branch and branch.strip():
+        config["branch"] = branch.strip()
+    if workflow and workflow.strip():
+        config["workflow"] = workflow.strip()
+    return config
+
+
+def build_process_exit_config(
+    *,
+    subject_id: str,
+    pid: int,
+    exit_code_file: str | None = None,
+    log_file: str | None = None,
+    expected_start_time: str | None = None,
+    label: str | None = None,
+) -> dict[str, Any]:
+    """Build the built-in local process exit adapter config."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        raise ValueError("pid must be a positive integer")
+    config: dict[str, Any] = {
+        "pid": pid,
+        "label": _normalize_label(label, subject_id),
+    }
+    if exit_code_file is not None:
+        if not isinstance(exit_code_file, str) or not exit_code_file.strip():
+            raise ValueError("exit_code_file must be a non-empty path")
+        config["exit_code_file"] = exit_code_file.strip()
+    if log_file is not None:
+        if not isinstance(log_file, str) or not log_file.strip():
+            raise ValueError("log_file must be a non-empty path")
+        config["log_file"] = log_file.strip()
+    if expected_start_time is not None:
+        if not isinstance(expected_start_time, str) or not expected_start_time.strip() or len(expected_start_time) > 120:
+            raise ValueError("expected_start_time must be a non-empty string <= 120 chars")
+        config["expected_start_time"] = expected_start_time.strip()
+    return config
+
+
+def build_endpoint_ready_config(
+    *,
+    subject_id: str,
+    target: str,
+    expected_status: list[int] | None = None,
+    body_regex: str | None = None,
+    timeout_sec: int = 5,
+    label: str | None = None,
+) -> dict[str, Any]:
+    """Build the built-in TCP/HTTP endpoint readiness adapter config."""
+    import re
+    from urllib.parse import urlsplit
+
+    if not isinstance(target, str) or not target.strip():
+        raise ValueError("target must be a non-empty URL or host:port")
+    text = target.strip()
+    if text.startswith(("http://", "https://")):
+        parsed = urlsplit(text)
+        if not parsed.hostname or parsed.username is not None or parsed.password is not None:
+            raise ValueError("target HTTP(S) URL must have a hostname and no credentials")
+        _ = parsed.port
+    else:
+        tcp_text = text if text.startswith("tcp://") else f"tcp://{text}"
+        parsed = urlsplit(tcp_text)
+        if not parsed.hostname or parsed.port is None:
+            raise ValueError("target TCP address must be host:port or tcp://host:port")
+    codes = [200] if expected_status is None else list(expected_status)
+    if (
+        not codes
+        or len(codes) > 20
+        or not all(not isinstance(c, bool) and isinstance(c, int) and 100 <= c <= 599 for c in codes)
+    ):
+        raise ValueError("expected_status must be a non-empty list of HTTP status codes (100-599)")
+    if body_regex is not None:
+        if not isinstance(body_regex, str) or not body_regex or len(body_regex) > MAX_PATTERN_CHARS:
+            raise ValueError(f"body_regex must be a non-empty regex <= {MAX_PATTERN_CHARS} chars")
+        try:
+            re.compile(body_regex)
+        except re.error as exc:
+            raise ValueError(f"invalid body_regex: {exc}") from exc
+    if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, int) or not 1 <= timeout_sec <= 15:
+        raise ValueError("timeout_sec must be an integer between 1 and 15")
+    config: dict[str, Any] = {
+        "target": text,
+        "expected_status": codes,
+        "timeout_sec": timeout_sec,
+        "label": _normalize_label(label, subject_id),
+    }
+    if body_regex is not None:
+        config["body_regex"] = body_regex
+    return config

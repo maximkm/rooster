@@ -258,10 +258,13 @@ def test_http_template_case_insensitive_labeled_terminal(tmp_path: Path) -> None
             timeout=5,
             check=False,
             env={
-                key: value
-                for key, value in os.environ.items()
-                if key.lower()
-                not in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
+                **{
+                    key: value
+                    for key, value in os.environ.items()
+                    if key.lower()
+                    not in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}
+                },
+                "ROOSTER_HTTP_ALLOW_PRIVATE": "1",
             },
         )
     finally:

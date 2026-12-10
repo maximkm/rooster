@@ -56,17 +56,20 @@ async def _workflow_exists(client: Client, workflow_id: str) -> bool:
 
 
 async def list_monitor_states(
-    client: Client, *, max_items: int = 200
+    client: Client, *, max_items: int = 200, running_only: bool = False
 ) -> list[MonitorState]:
     states: list[MonitorState] = []
-    async for info in client.list_workflows(limit=max_items):
+    query = f'WorkflowType = "{MONITOR_WORKFLOW_NAME}"'
+    if running_only:
+        query += ' AND ExecutionStatus = "Running"'
+    async for info in client.list_workflows(query=query, limit=max_items):
         if info.id.startswith("monitor:v1:") is False:
             continue
         handle = client.get_workflow_handle(info.id, result_type=MonitorState)
         if info.status is None:
             continue
         try:
-            if info.status.name == "RUNNING":
+            if info.status.name in {"RUNNING", "PAUSED"}:
                 state = await handle.query("status", result_type=MonitorState)
             else:
                 state = await asyncio.wait_for(handle.result(), timeout=5)
@@ -83,7 +86,7 @@ async def start_monitor(
         return await get_monitor_state(client, spec.monitor_id)
     active = [
         state
-        for state in await list_monitor_states(client)
+        for state in await list_monitor_states(client, running_only=True)
         if state.lifecycle != "TERMINAL"
     ]
     if len(active) >= MAX_ACTIVE_MONITORS:
@@ -120,7 +123,7 @@ async def get_monitor_state(client: Client, monitor_id: str) -> MonitorState:
     description = await handle.describe()
     if description.status is None:
         raise RuntimeError("monitor execution status is unavailable")
-    if description.status.name == "RUNNING":
+    if description.status.name in {"RUNNING", "PAUSED"}:
         return await handle.query("status", result_type=MonitorState)
     return await asyncio.wait_for(handle.result(), timeout=5)
 

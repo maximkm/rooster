@@ -1,5 +1,29 @@
 # Changelog
 
+All notable changes to Rooster (formerly Codex Monitor) are recorded here.
+
+## Unreleased
+
+- **Security hardening:**
+  - `templates/jira_issue.py`: pin `JIRA_PERSONAL_TOKEN` transmission to allowlisted hosts (`JIRA_URL` / `ROOSTER_JIRA_ALLOWED_HOSTS`) and block all HTTP redirects.
+  - `templates/http_json.py`: enforce DNS/IP SSRF blocking for non-global/private/loopback/IPv4-mapped IPv6 addresses (opt-in via `ROOSTER_HTTP_ALLOW_PRIVATE=1`), block redirects, and validate `env_headers` names against RFC token syntax.
+  - `rooster/mcp_events.py`: add `--workspace` flag to `serve-events`, refuse local file/log/process event subscriptions when `workspace_cwd` is `/` or `$HOME`, bracket IPv6 `Host` headers, enforce socket timeout on HTTP requests, and increment monitor generation cleanly on re-subscribe after unsubscribe.
+  - `rooster/redaction.py`: redact JSON-quoted secret keys/values (`"token": "..."`) and bearer tokens before generic key redaction.
+- **Clean-Mac installer & host portability:**
+  - `rooster install --no-codex`, `rooster install-codex` / `uninstall-codex`, and non-fatal Codex checks in `rooster doctor` allow clean macOS installs for Antigravity-only or Claude-Code-only users without Codex CLI installed.
+  - `install.sh`: support tag/SHA `--ref` tarballs, `python3.14`, space-safe `$TMPDIR`, non-interactive CI piping (`! -t 1 || ! -r /dev/tty`), `~/.local/bin/rooster` convenience symlink, and preserve error details on host registration failures.
+  - Network-only built-in adapters (`http-json`, `jira-issue`, `github-pr`, `github-actions`, `endpoint-ready`) allow `workspace_cwd = "/"` for GUI MCP hosts; forward operator env vars in `dev.rooster.worker.plist`; fix `source_project_dir()` inside installed wheel releases.
+- **New built-in triggers (zero extra dependencies):**
+  - `github-actions` (`create_github_actions_monitor`, `rooster watch ci`, `rooster.github.actions.finished`)
+  - `process-exit` (`create_process_monitor`, `rooster watch pid`, `rooster.process.exited`)
+  - `endpoint-ready` (`create_endpoint_monitor`, `rooster watch ready`, `rooster.endpoint.ready`)
+- **Runtime reliability:**
+  - Non-blocking `rooster mcp` startup (`mcp.run(show_banner=False)` without blocking `ensure_backend()` before `initialize`) and `asyncio.to_thread` offloading in `monitor_context` / `doctor`.
+  - `WakeDispatcherWorkflow` fails fast on permanent `DELIVERY_FAILED` behind a replay-safe `workflow.patched("dispatcher-fail-fast-v1")` guard.
+  - `list_monitor_states` uses Temporal visibility filtering (`WorkflowType = "codex-monitor.v1.MonitorWorkflow"`) and handles `PAUSED` executions.
+  - Fix orphan-claim requeue race in `antigravity_transport.py` / `claude_transport.py`, socket FD leak in `desktop_ipc.py`, UTF-8 overlap boundary in `log_regex.py`, and safe `yql.py` UI template formatting.
+  - Add GitHub Actions CI workflow (`.github/workflows/ci.yml`).
+
 ## 0.7.0 — 2026-12-08
 
 - Add **MCP Events** transport (`rooster/mcp_events.py`, `rooster serve-events`): Streamable HTTP JSON-RPC endpoint advertising `capabilities.events` (`initialize` and MCP 2.0 `server/discover`), `events/list`, `events/subscribe`, `events/unsubscribe`, Standard Webhooks HMAC-SHA256 signing with rotation window, callback challenge verification (`-32015`), SSRF protection (HTTPS + global IP pinning, IPv4-mapped IPv6 blocking, no redirects), and Temporal-backed delivery (`mcpevt-<sub_id>`). Local stdio Codex continues using Desktop IPC + App Server fallback.
@@ -42,9 +66,6 @@
 - Repair rollback service restoration, invalidate stale worker health and preserve operator disable.
 - Bound subprocess input/output/exit and process-group lifetime; detect log rotation and short markers split across reads.
 - Add regression and real local Temporal checks, historical replay evidence, type checks and operational runbook. Native Desktop canaries remain a separate acceptance gate. Python minimum is 3.11, matching the existing stdlib `tomllib` dependency.
-
-
-All notable changes to Rooster (formerly Codex Monitor) are recorded here.
 
 ## 0.3.2 — 2026-09-08
 

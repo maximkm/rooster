@@ -291,6 +291,10 @@ class WakeDispatcherWorkflow:
                 final_result = result
                 if result.status == DELIVERY_DELIVERED:
                     break
+                if result.status == DELIVERY_FAILED and workflow.patched(
+                    "dispatcher-fail-fast-v1"
+                ):
+                    break
                 if (
                     result.status == DELIVERY_FAILED
                     and index == len(WAKE_RETRY_DELAYS) - 1

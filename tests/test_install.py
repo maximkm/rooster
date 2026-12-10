@@ -454,12 +454,15 @@ def test_failed_upgrade_restarts_previously_loaded_services(tmp_path, monkeypatc
         (launch_agents / f"{label}.plist").write_bytes(b"previous")
     monkeypatch.setattr(install, "LAUNCH_AGENTS", launch_agents)
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
-    monkeypatch.setattr(install, "_preflight", lambda *_: {"temporal": "/bin/true"})
+    monkeypatch.setattr(
+        install, "_preflight", lambda *a, **kw: {"temporal": "/bin/true", "codex": "/bin/true"}
+    )
     monkeypatch.setattr(install, "_copy_release", lambda *_: new)
     monkeypatch.setattr(install, "_write_registry", lambda *_: None)
     monkeypatch.setattr(install, "_reload_services", lambda *a, **kw: None)
     monkeypatch.setattr(install, "_register_skill", lambda *_: None)
     monkeypatch.setattr(install, "launchd_loaded", lambda _: True)
+    monkeypatch.setattr(install, "_wait_unloaded", lambda *a, **kw: None)
     healthy = BackendStatus(True, True, True, False, False, "ready")
     monkeypatch.setattr(install, "inspect_backend", lambda *_: healthy)
     monkeypatch.setattr(install, "ensure_backend", lambda *a, **kw: healthy)

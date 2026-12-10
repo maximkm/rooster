@@ -14,20 +14,26 @@ def test_catalog_points_to_typed_mcp_tools() -> None:
     catalog = monitor_preset_catalog()
 
     assert [item["name"] for item in catalog] == [
-        "yql-query",
-        "http-json-status",
-        "local-log-regex",
-        "jira-issue",
-        "file-change",
+        "github-actions",
         "github-pr",
+        "jira-issue",
+        "process-exit",
+        "endpoint-ready",
+        "local-log-regex",
+        "file-change",
+        "http-json-status",
+        "yql-query",
     ]
     assert {item["tool"] for item in catalog} == {
-        "create_yql_monitor",
-        "create_http_json_monitor",
-        "create_log_monitor",
-        "create_jira_monitor",
-        "create_file_monitor",
+        "create_github_actions_monitor",
         "create_github_pr_monitor",
+        "create_jira_monitor",
+        "create_process_monitor",
+        "create_endpoint_monitor",
+        "create_log_monitor",
+        "create_file_monitor",
+        "create_http_json_monitor",
+        "create_yql_monitor",
     }
 
 
@@ -37,12 +43,15 @@ async def test_mcp_exposes_catalog_and_typed_presets() -> None:
 
     assert {
         "list_monitor_presets",
-        "create_yql_monitor",
-        "create_http_json_monitor",
-        "create_log_monitor",
-        "create_jira_monitor",
-        "create_file_monitor",
+        "create_github_actions_monitor",
         "create_github_pr_monitor",
+        "create_jira_monitor",
+        "create_process_monitor",
+        "create_endpoint_monitor",
+        "create_log_monitor",
+        "create_file_monitor",
+        "create_http_json_monitor",
+        "create_yql_monitor",
         "create_json_monitor",
     } <= tools
     assert await list_monitor_presets() == monitor_preset_catalog()

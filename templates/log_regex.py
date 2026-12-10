@@ -62,7 +62,10 @@ def validate(request: dict) -> tuple[dict, Path, dict[str, list[re.Pattern[str]]
     elif not isinstance(raw_workspace, str) or not Path(raw_workspace).is_absolute():
         fail("workspace_cwd must be an absolute path")
     else:
-        cwd = Path(raw_workspace).resolve(strict=True)
+        try:
+            cwd = Path(raw_workspace).resolve(strict=True)
+        except OSError as exc:
+            fail(f"workspace_cwd cannot be resolved: {exc}")
         if not cwd.is_dir():
             fail("workspace_cwd must be an existing directory")
     candidate = Path(raw_file)
@@ -137,6 +140,10 @@ def main() -> None:
         stream.seek(scan_offset)
         data = stream.read(MAX_READ_BYTES)
         next_offset = stream.tell()
+    if scan_offset > 0:
+        while data and (data[0] & 0xC0) == 0x80:
+            data = data[1:]
+            scan_offset += 1
     next_cursor = {"offset": next_offset, "file_identity": identity}
     new_bytes = max(0, next_offset - offset)
     text = data.decode("utf-8", errors="replace")

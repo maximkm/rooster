@@ -16,6 +16,7 @@ from .install import (
     enable_global,
     install_antigravity,
     install_claude,
+    install_codex,
     install_global,
     installation_status,
     preflight_install,
@@ -25,6 +26,7 @@ from .install import (
     source_project_dir,
     uninstall_antigravity,
     uninstall_claude,
+    uninstall_codex,
     uninstall_global,
 )
 from .settings import Settings
@@ -41,6 +43,9 @@ def _adapter_init(template_name: str, destination: Path) -> None:
         "jira-issue": "jira_issue.py",
         "file-change": "file_change.py",
         "github-pr": "github_pr.py",
+        "github-actions": "github_actions.py",
+        "process-exit": "process_exit.py",
+        "endpoint-ready": "endpoint_ready.py",
     }
     source = source_project_dir() / "templates" / templates[template_name]
     destination = destination.expanduser().resolve()
@@ -181,14 +186,49 @@ def _add_watch_parser(sub: argparse._SubParsersAction) -> None:
     pr.add_argument("--watch-checks", action="store_true")
     pr.add_argument("--ignore-author", action="append", dest="ignore_authors")
 
+    ci = kinds.add_parser(
+        "ci", parents=[common], help="GitHub Actions workflow run completion"
+    )
+    ci.add_argument("repo", help="GitHub repository in owner/name format")
+    ci.add_argument("--run-id", type=int)
+    ci.add_argument("--branch")
+    ci.add_argument("--workflow")
+
+    pid = kinds.add_parser(
+        "pid", parents=[common], help="local process PID exit (with PID-reuse guard)"
+    )
+    pid.set_defaults(interval=15)
+    pid.add_argument("subject_id")
+    pid.add_argument("pid", type=int)
+    pid.add_argument("--exit-code-file")
+    pid.add_argument("--log-file")
+
+    ready = kinds.add_parser(
+        "ready", parents=[common], help="TCP port or HTTP(S) endpoint readiness"
+    )
+    ready.set_defaults(interval=15)
+    ready.add_argument("subject_id")
+    ready.add_argument("target", help="http(s)://... URL or host:port")
+    ready.add_argument(
+        "--status",
+        type=int,
+        action="append",
+        dest="expected_status",
+        help="expected HTTP status code (default: 200)",
+    )
+    ready.add_argument("--body-regex")
+
 
 def _watch_target(args: argparse.Namespace):
     from .presets import (
+        build_endpoint_ready_config,
         build_file_change_config,
+        build_github_actions_config,
         build_github_pr_config,
         build_http_json_config,
         build_jira_issue_config,
         build_log_regex_config,
+        build_process_exit_config,
     )
     from .watch import WatchTarget
     from .yql_contract import (
@@ -282,6 +322,38 @@ def _watch_target(args: argparse.Namespace):
         return WatchTarget(
             "json", "github-pr", f"{args.repo.strip()}#{args.pr_number}", config
         )
+    if args.watch_kind == "ci":
+        config = build_github_actions_config(
+            repo=args.repo,
+            run_id=args.run_id,
+            branch=args.branch,
+            workflow=args.workflow,
+            label=args.label,
+        )
+        subject = (
+            f"{args.repo.strip()}#run-{args.run_id}"
+            if args.run_id is not None
+            else f"{args.repo.strip()}:{args.workflow or args.branch}"
+        )
+        return WatchTarget("json", "github-actions", subject, config)
+    if args.watch_kind == "pid":
+        config = build_process_exit_config(
+            subject_id=args.subject_id,
+            pid=args.pid,
+            exit_code_file=args.exit_code_file,
+            log_file=args.log_file,
+            label=args.label,
+        )
+        return WatchTarget("json", "process-exit", args.subject_id, config)
+    if args.watch_kind == "ready":
+        config = build_endpoint_ready_config(
+            subject_id=args.subject_id,
+            target=args.target,
+            expected_status=args.expected_status,
+            body_regex=args.body_regex,
+            label=args.label,
+        )
+        return WatchTarget("json", "endpoint-ready", args.subject_id, config)
     config = json.loads(args.config)
     return WatchTarget("json", args.adapter_name, args.subject_id, config)
 
@@ -318,6 +390,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     install.add_argument("--source-root", type=Path, default=source_project_dir())
     install.add_argument("--keep-releases", type=int, default=2)
+    install.add_argument(
+        "--no-codex",
+        action="store_true",
+        help="install core backend without requiring or registering Codex",
+    )
+    sub.add_parser(
+        "install-codex",
+        help="register the active release with Codex (global MCP + skill)",
+    )
+    sub.add_parser("uninstall-codex", help="remove the Codex registration")
     sub.add_parser(
         "install-claude",
         help="register the active release with Claude Code (user MCP + skill)",
@@ -334,6 +416,11 @@ def build_parser() -> argparse.ArgumentParser:
         "preflight", help="validate source input or active release without writes"
     )
     preflight.add_argument("--source-root", type=Path)
+    preflight.add_argument(
+        "--no-codex",
+        action="store_true",
+        help="skip Codex checks when preflighting a source install",
+    )
     sub.add_parser("status", help="show backend and installation status")
     sub.add_parser("doctor", help="alias for status")
     sub.add_parser("enable", help="enable and start the durable backend")
@@ -377,6 +464,12 @@ def build_parser() -> argparse.ArgumentParser:
     serve_events.add_argument("--host", default="127.0.0.1")
     serve_events.add_argument("--port", type=int, default=8765)
     serve_events.add_argument(
+        "--workspace",
+        type=Path,
+        default=None,
+        help="scoped workspace directory for file/log/process events (default: cwd)",
+    )
+    serve_events.add_argument(
         "--allow-private-callbacks",
         action="store_true",
         help="allow non-public HTTP/HTTPS callbacks (local testing only)",
@@ -394,7 +487,16 @@ def build_parser() -> argparse.ArgumentParser:
     initialize = adapter_sub.add_parser("init")
     initialize.add_argument(
         "template",
-        choices=["http-json", "log-regex", "jira-issue", "file-change", "github-pr"],
+        choices=[
+            "http-json",
+            "log-regex",
+            "jira-issue",
+            "file-change",
+            "github-pr",
+            "github-actions",
+            "process-exit",
+            "endpoint-ready",
+        ],
     )
     initialize.add_argument("destination", type=Path)
     return parser
@@ -417,9 +519,15 @@ def main() -> None:
                     install_global(
                         args.source_root,
                         keep_releases=args.keep_releases,
+                        register_codex=not args.no_codex,
                     )
                 )
             )
+        elif args.command == "install-codex":
+            _print(install_codex())
+        elif args.command == "uninstall-codex":
+            uninstall_codex()
+            _print({"codex_registration_removed": True})
         elif args.command == "install-claude":
             _print(install_claude())
         elif args.command == "uninstall-claude":
@@ -432,7 +540,9 @@ def main() -> None:
             _print({"antigravity_registration_removed": True})
         elif args.command == "preflight":
             _print(
-                preflight_install(args.source_root)
+                preflight_install(
+                    args.source_root, register_codex=not args.no_codex
+                )
                 if args.source_root is not None
                 else preflight_runtime()
             )
@@ -472,6 +582,7 @@ def main() -> None:
                 host=args.host,
                 port=args.port,
                 allow_private_callbacks=args.allow_private_callbacks,
+                workspace_cwd=args.workspace,
             )
         elif args.command == "worker":
             from .worker import main as worker_main

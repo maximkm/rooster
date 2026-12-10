@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import re
-from pathlib import Path
 
 from ..models import (
     OBSERVATION_CANCELLED,
@@ -66,6 +65,7 @@ def observe_yql(request: ObserveRequest, settings: Settings) -> Observation:
         str(request.spec.config.get("proxy") or default_yql_proxy()),
         allowed_yql_proxies(),
     )
+    settings.adapter_runtime_dir.mkdir(parents=True, exist_ok=True)
     result = run_capped_process(
         [
             settings.yt_bin,
@@ -84,7 +84,7 @@ def observe_yql(request: ObserveRequest, settings: Settings) -> Observation:
             "--format",
             "<encode_utf8=%false>json",
         ],
-        cwd=Path(request.spec.workspace_cwd),
+        cwd=settings.adapter_runtime_dir,
         env=_yql_env(),
         timeout_sec=20,
     )
@@ -120,11 +120,14 @@ def observe_yql(request: ObserveRequest, settings: Settings) -> Observation:
         summary = f"YQL query {query_id} failed: {evidence['error']}"
     cluster = proxy.split(".", 1)[0]
     ui_template = (os.environ.get("ROOSTER_YQL_UI_URL_TEMPLATE") or "").strip()
-    source_url = (
-        ui_template.format(cluster=cluster, query_id=query_id, proxy=proxy)
-        if ui_template
-        else None
-    )
+    source_url: str | None = None
+    if ui_template:
+        try:
+            source_url = ui_template.format(
+                cluster=cluster, query_id=query_id, proxy=proxy
+            )
+        except (KeyError, ValueError, IndexError):
+            source_url = None
     return Observation(
         status=status,
         summary=summary,

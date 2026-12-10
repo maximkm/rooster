@@ -5,10 +5,9 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
-
-import tomllib
 
 ADAPTER_NAME_PATTERN = re.compile(r"[a-z][a-z0-9-]{0,63}")
 ENV_NAME_PATTERN = re.compile(r"[A-Z_][A-Z0-9_]{0,127}")

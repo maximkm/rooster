@@ -49,11 +49,14 @@ from .models import (
     WakeDeliveryResult,
 )
 from .presets import (
+    build_endpoint_ready_config,
     build_file_change_config,
+    build_github_actions_config,
     build_github_pr_config,
     build_http_json_config,
     build_jira_issue_config,
     build_log_regex_config,
+    build_process_exit_config,
 )
 from .redaction import redact_text
 from .settings import Settings
@@ -285,6 +288,66 @@ def event_catalog() -> list[dict[str, Any]]:
             "payloadSchema": _BASE_PAYLOAD_SCHEMA,
         },
         {
+            "name": "rooster.github.actions.finished",
+            "description": (
+                "Fires when a GitHub Actions workflow run completes, fails, or is cancelled."
+            ),
+            "delivery": ["webhook"],
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string"},
+                    "run_id": {"type": "integer", "minimum": 1},
+                    "branch": {"type": "string"},
+                    "workflow": {"type": "string"},
+                    "poll_interval_sec": {"type": "integer", "default": 30},
+                },
+                "required": ["repo"],
+                "additionalProperties": False,
+            },
+            "payloadSchema": _BASE_PAYLOAD_SCHEMA,
+        },
+        {
+            "name": "rooster.endpoint.ready",
+            "description": (
+                "Fires when a TCP port or HTTP(S) readiness endpoint becomes available."
+            ),
+            "delivery": ["webhook"],
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "subject_id": {"type": "string"},
+                    "target": {"type": "string"},
+                    "expected_status": {"type": "array", "items": {"type": "integer"}},
+                    "body_regex": {"type": "string"},
+                    "poll_interval_sec": {"type": "integer", "default": 15},
+                },
+                "required": ["subject_id", "target"],
+                "additionalProperties": False,
+            },
+            "payloadSchema": _BASE_PAYLOAD_SCHEMA,
+        },
+        {
+            "name": "rooster.process.exited",
+            "description": (
+                "Fires when a local OS PID exits (with PID-reuse protection)."
+            ),
+            "delivery": ["webhook"],
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "subject_id": {"type": "string"},
+                    "pid": {"type": "integer", "minimum": 1},
+                    "exit_code_file": {"type": "string"},
+                    "log_file": {"type": "string"},
+                    "poll_interval_sec": {"type": "integer", "default": 15},
+                },
+                "required": ["subject_id", "pid"],
+                "additionalProperties": False,
+            },
+            "payloadSchema": _BASE_PAYLOAD_SCHEMA,
+        },
+        {
             "name": "rooster.yql.query.finished",
             "description": (
                 "Fires when an existing YQL Query Tracker query completes, fails, "
@@ -451,9 +514,12 @@ def _post_pinned_webhook(
     scheme, hostname, port, target, resolved_ips = resolve_and_validate_callback(
         url, allow_private_callbacks=allow_private_callbacks
     )
-    host_header = hostname if (
-        (scheme == "https" and port == 443) or (scheme == "http" and port == 80)
-    ) else f"{hostname}:{port}"
+    host_for_header = f"[{hostname}]" if ":" in hostname else hostname
+    host_header = (
+        host_for_header
+        if ((scheme == "https" and port == 443) or (scheme == "http" and port == 80))
+        else f"{host_for_header}:{port}"
+    )
     request_headers = {"Host": host_header, **headers}
 
     last_exc: Exception | None = None
@@ -502,24 +568,39 @@ class SubscriptionStore:
         self.root.mkdir(parents=True, exist_ok=True)
         os.chmod(self.root, 0o700)
 
-    def _locked_load(self, fd: int) -> dict[str, dict[str, Any]]:
+    def _locked_load_doc(self, fd: int) -> dict[str, Any]:
         if not self.file_path.exists():
-            return {}
+            return {"schema_version": 1, "subscriptions": {}, "generations": {}}
         raw = json.loads(self.file_path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict) or not isinstance(raw.get("subscriptions"), dict):
             raise RuntimeError(f"corrupt subscription store: {self.file_path}")
-        return raw["subscriptions"]
+        if not isinstance(raw.get("generations"), dict):
+            raw["generations"] = {}
+        return raw
 
-    def _locked_save(self, subs: dict[str, dict[str, Any]]) -> None:
+    def _locked_load(self, fd: int) -> dict[str, dict[str, Any]]:
+        return self._locked_load_doc(fd)["subscriptions"]
+
+    def _locked_save(
+        self,
+        subs: dict[str, dict[str, Any]],
+        generations: dict[str, int] | None = None,
+    ) -> None:
         self._ensure_dir()
         fd, tmp_name = tempfile.mkstemp(
             prefix=".subscriptions.", suffix=".tmp", dir=self.root
         )
         os.chmod(tmp_name, 0o600)
         try:
+            payload: dict[str, Any] = {
+                "schema_version": 1,
+                "subscriptions": subs,
+            }
+            if generations is not None:
+                payload["generations"] = generations
             with os.fdopen(fd, "w", encoding="utf-8") as stream:
                 json.dump(
-                    {"schema_version": 1, "subscriptions": subs},
+                    payload,
                     stream,
                     ensure_ascii=False,
                     sort_keys=True,
@@ -561,21 +642,40 @@ class SubscriptionStore:
 
     def upsert(self, sub: EventSubscription) -> EventSubscription:
         def op(fd: int) -> EventSubscription:
-            subs = self._locked_load(fd)
-            subs[sub.subscription_id] = asdict(sub)
-            self._locked_save(subs)
+            doc = self._locked_load_doc(fd)
+            doc["subscriptions"][sub.subscription_id] = asdict(sub)
+            prev_gen = doc["generations"].get(sub.subscription_id, 0)
+            if not isinstance(prev_gen, int) or sub.generation > prev_gen:
+                doc["generations"][sub.subscription_id] = sub.generation
+            self._locked_save(doc["subscriptions"], doc["generations"])
             return sub
 
         return self._with_lock(op)
 
     def delete(self, subscription_id: str) -> EventSubscription | None:
         def op(fd: int) -> EventSubscription | None:
-            subs = self._locked_load(fd)
-            removed = subs.pop(subscription_id, None)
+            doc = self._locked_load_doc(fd)
+            removed = doc["subscriptions"].pop(subscription_id, None)
             if removed is not None:
-                self._locked_save(subs)
+                prev_gen = doc["generations"].get(subscription_id, 0)
+                removed_gen = removed.get("generation", 1)
+                if isinstance(removed_gen, int) and (
+                    not isinstance(prev_gen, int) or removed_gen > prev_gen
+                ):
+                    doc["generations"][subscription_id] = removed_gen
+                self._locked_save(doc["subscriptions"], doc["generations"])
                 return EventSubscription(**removed)
             return None
+
+        return self._with_lock(op)
+
+    def next_generation(self, subscription_id: str) -> int:
+        def op(fd: int) -> int:
+            doc = self._locked_load_doc(fd)
+            prev_gen = doc["generations"].get(subscription_id, 0)
+            if not isinstance(prev_gen, int) or prev_gen < 0:
+                prev_gen = 0
+            return prev_gen + 1
 
         return self._with_lock(op)
 
@@ -689,12 +789,13 @@ def build_monitor_spec_for_event(
             f"{repo.strip()}#{pr_number}",
         )
     elif event_name == "rooster.http.status.changed":
-        subject_id = str(arguments.get("subject_id", "")).strip()
+        raw_subject = arguments.get("subject_id")
         url = arguments.get("url")
-        if not subject_id or not isinstance(url, str):
+        if not isinstance(raw_subject, str) or not raw_subject.strip() or not isinstance(url, str):
             raise McpEventsError(
                 INVALID_PARAMS_ERROR_CODE, "subject_id and url are required"
             )
+        subject_id = raw_subject.strip()
         config = build_http_json_config(
             subject_id=subject_id,
             url=url,
@@ -708,12 +809,20 @@ def build_monitor_spec_for_event(
         )
         adapter_type, adapter_name = "json", "http-json"
     elif event_name == "rooster.log.pattern.matched":
-        subject_id = str(arguments.get("subject_id", "")).strip()
+        resolved_ws = workspace_cwd.resolve()
+        if resolved_ws in {Path("/"), Path.home().resolve()}:
+            raise McpEventsError(
+                INVALID_PARAMS_ERROR_CODE,
+                "rooster.log.pattern.matched requires a scoped --workspace directory "
+                "(cannot serve from / or $HOME)",
+            )
+        raw_subject = arguments.get("subject_id")
         file_path = arguments.get("file")
-        if not subject_id or not isinstance(file_path, str):
+        if not isinstance(raw_subject, str) or not raw_subject.strip() or not isinstance(file_path, str):
             raise McpEventsError(
                 INVALID_PARAMS_ERROR_CODE, "subject_id and file are required"
             )
+        subject_id = raw_subject.strip()
         config = build_log_regex_config(
             subject_id=subject_id,
             file=file_path,
@@ -724,12 +833,20 @@ def build_monitor_spec_for_event(
         )
         adapter_type, adapter_name = "json", "log-regex"
     elif event_name == "rooster.file.changed":
-        subject_id = str(arguments.get("subject_id", "")).strip()
+        resolved_ws = workspace_cwd.resolve()
+        if resolved_ws in {Path("/"), Path.home().resolve()}:
+            raise McpEventsError(
+                INVALID_PARAMS_ERROR_CODE,
+                "rooster.file.changed requires a scoped --workspace directory "
+                "(cannot serve from / or $HOME)",
+            )
+        raw_subject = arguments.get("subject_id")
         path = arguments.get("path")
-        if not subject_id or not isinstance(path, str):
+        if not isinstance(raw_subject, str) or not raw_subject.strip() or not isinstance(path, str):
             raise McpEventsError(
                 INVALID_PARAMS_ERROR_CODE, "subject_id and path are required"
             )
+        subject_id = raw_subject.strip()
         config = build_file_change_config(
             subject_id=subject_id,
             path=path,
@@ -738,6 +855,60 @@ def build_monitor_spec_for_event(
             hash_content=arguments.get("hash_content", True),
         )
         adapter_type, adapter_name = "json", "file-change"
+    elif event_name == "rooster.github.actions.finished":
+        repo = arguments.get("repo")
+        if not isinstance(repo, str):
+            raise McpEventsError(INVALID_PARAMS_ERROR_CODE, "repo is required")
+        config = build_github_actions_config(
+            repo=repo,
+            run_id=arguments.get("run_id"),
+            branch=arguments.get("branch"),
+            workflow=arguments.get("workflow"),
+        )
+        run_id = arguments.get("run_id")
+        subject_id = (
+            f"{repo.strip()}#run-{run_id}"
+            if run_id is not None
+            else f"{repo.strip()}:{arguments.get('workflow') or arguments.get('branch')}"
+        )
+        adapter_type, adapter_name = "json", "github-actions"
+    elif event_name == "rooster.endpoint.ready":
+        raw_subject = arguments.get("subject_id")
+        target = arguments.get("target")
+        if not isinstance(raw_subject, str) or not raw_subject.strip() or not isinstance(target, str):
+            raise McpEventsError(
+                INVALID_PARAMS_ERROR_CODE, "subject_id and target are required"
+            )
+        subject_id = raw_subject.strip()
+        config = build_endpoint_ready_config(
+            subject_id=subject_id,
+            target=target,
+            expected_status=arguments.get("expected_status"),
+            body_regex=arguments.get("body_regex"),
+        )
+        adapter_type, adapter_name = "json", "endpoint-ready"
+    elif event_name == "rooster.process.exited":
+        resolved_ws = workspace_cwd.resolve()
+        if resolved_ws in {Path("/"), Path.home().resolve()}:
+            raise McpEventsError(
+                INVALID_PARAMS_ERROR_CODE,
+                "rooster.process.exited requires a scoped --workspace directory "
+                "(cannot serve from / or $HOME)",
+            )
+        raw_subject = arguments.get("subject_id")
+        pid = arguments.get("pid")
+        if not isinstance(raw_subject, str) or not raw_subject.strip() or isinstance(pid, bool) or not isinstance(pid, int):
+            raise McpEventsError(
+                INVALID_PARAMS_ERROR_CODE, "subject_id and integer pid are required"
+            )
+        subject_id = raw_subject.strip()
+        config = build_process_exit_config(
+            subject_id=subject_id,
+            pid=pid,
+            exit_code_file=arguments.get("exit_code_file"),
+            log_file=arguments.get("log_file"),
+        )
+        adapter_type, adapter_name = "json", "process-exit"
     elif event_name == "rooster.yql.query.finished":
         query_id = arguments.get("query_id")
         if not isinstance(query_id, str) or not query_id.strip():
@@ -1091,7 +1262,11 @@ class McpEventsHandler:
             arguments=arguments,
         )
         existing = self.store.get(sub_id)
-        generation = existing.generation if existing is not None else 1
+        generation = (
+            existing.generation
+            if existing is not None
+            else self.store.next_generation(sub_id)
+        )
         spec = build_monitor_spec_for_event(
             event_name=event_name,
             arguments=arguments,
@@ -1221,6 +1396,7 @@ def serve_mcp_events_http(
     port: int = 8765,
     auth_token: str | None = None,
     allow_private_callbacks: bool = False,
+    workspace_cwd: Path | None = None,
 ) -> None:
     """Run the Streamable HTTP MCP Events server."""
     expected_token = (auth_token or os.environ.get("ROOSTER_EVENTS_AUTH_TOKEN") or "").strip()
@@ -1230,10 +1406,16 @@ def serve_mcp_events_http(
             "ROOSTER_EVENTS_AUTH_TOKEN"
         )
     handler_core = McpEventsHandler(
-        settings, allow_private_callbacks=allow_private_callbacks
+        settings,
+        workspace_cwd=workspace_cwd,
+        allow_private_callbacks=allow_private_callbacks,
     )
 
     class _RequestHandler(BaseHTTPRequestHandler):
+        def setup(self) -> None:
+            super().setup()
+            self.request.settimeout(10)
+
         def log_message(self, format: str, *args: object) -> None:
             return
 

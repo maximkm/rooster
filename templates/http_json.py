@@ -3,14 +3,47 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
+import re
+import socket
 import sys
 from urllib.parse import urlsplit, urlunsplit
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 MAX_BODY_BYTES = 1024 * 1024
 MAX_LABEL_CHARS = 160
+HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+
+
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ARG002
+        fail(f"refusing to follow HTTP {code} redirect")
+
+
+def _validate_target_ips(hostname: str, port: int) -> None:
+    if os.environ.get("ROOSTER_HTTP_ALLOW_PRIVATE") == "1":
+        return
+    try:
+        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        fail(f"failed to resolve host {hostname!r}: {exc}")
+    if not infos:
+        fail(f"host {hostname!r} resolved to no addresses")
+    for info in infos:
+        raw_ip = info[4][0].split("%", 1)[0]
+        try:
+            addr = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            fail(f"invalid resolved IP address {raw_ip!r}")
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        if not addr.is_global:
+            fail(
+                f"refusing to connect to non-global IP {addr} for {hostname!r} "
+                "(set ROOSTER_HTTP_ALLOW_PRIVATE=1 to allow private/loopback targets)"
+            )
 
 
 def fail(message: str) -> None:
@@ -71,6 +104,8 @@ def validate_config(config: object) -> dict:
             isinstance(entry[key], str) and entry[key] for key in ("name", "env")
         ):
             fail("env_headers name/env must be non-empty strings")
+        if not HEADER_NAME_RE.fullmatch(entry["name"]):
+            fail(f"env_headers name {entry['name']!r} is not a valid HTTP header name")
     timeout = config.get("timeout_sec", 10)
     if (
         isinstance(timeout, bool)
@@ -119,8 +154,12 @@ def main() -> None:
         if value is None:
             fail(f"allowlisted environment variable {entry['env']!r} is missing")
         headers[entry["name"]] = value
+    parsed = urlsplit(config["url"])
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    _validate_target_ips(parsed.hostname or "", port)
     http_request = Request(config["url"], headers=headers, method="GET")
-    with urlopen(
+    opener = build_opener(_NoRedirectHandler())
+    with opener.open(
         http_request, timeout=float(config.get("timeout_sec", 10))
     ) as response:
         body = response.read(MAX_BODY_BYTES + 1)

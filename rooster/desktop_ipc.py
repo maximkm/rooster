@@ -227,19 +227,22 @@ class _DesktopIpcClient:
                 f"could not connect to Desktop IPC socket: {exc}"
             ) from exc
         self.client_id = INITIAL_CLIENT_ID
-        response = self._request(
-            "initialize",
-            0,
-            {"clientType": "codex-monitor"},
-            delivery_sensitive=False,
-        )
-        result = response.get("result")
-        client_id = result.get("clientId") if isinstance(result, dict) else None
-        if not isinstance(client_id, str) or not client_id:
-            self.close()
-            raise DesktopIpcUnavailable(
-                "Desktop IPC initialize response did not contain a client id"
+        try:
+            response = self._request(
+                "initialize",
+                0,
+                {"clientType": "codex-monitor"},
+                delivery_sensitive=False,
             )
+            result = response.get("result")
+            client_id = result.get("clientId") if isinstance(result, dict) else None
+            if not isinstance(client_id, str) or not client_id:
+                raise DesktopIpcUnavailable(
+                    "Desktop IPC initialize response did not contain a client id"
+                )
+        except Exception:
+            self.close()
+            raise
         self.client_id = client_id
 
     def close(self) -> None:

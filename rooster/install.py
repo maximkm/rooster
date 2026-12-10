@@ -89,7 +89,14 @@ class _SymlinkSnapshot:
 
 
 def source_project_dir() -> Path:
-    return Path(__file__).resolve().parents[1]
+    candidate = Path(__file__).resolve().parents[1]
+    if (candidate / "pyproject.toml").is_file():
+        return candidate
+    for parent in Path(__file__).resolve().parents:
+        packaged = parent / "source" / "rooster"
+        if (packaged / "pyproject.toml").is_file():
+            return packaged
+    return candidate
 
 
 def _source_files(root: Path) -> list[Path]:
@@ -207,19 +214,22 @@ def _resolve_binary(label: str, executable: str) -> str | None:
     return None
 
 
-def _preflight(project_dir: Path, settings: Settings) -> dict[str, str]:
+def _preflight(
+    project_dir: Path, settings: Settings, *, register_codex: bool = True
+) -> dict[str, str]:
     errors = []
     if sys.platform != "darwin":
         errors.append("v1 global installer supports macOS launchd only")
     if not project_dir.is_dir() or not (project_dir / "pyproject.toml").is_file():
         errors.append(f"rooster source is incomplete: {project_dir}")
-    binaries = {}
-    for label, executable in (
-        ("python3", "python3"),
+    binaries: dict[str, str] = {}
+    required_binaries: list[tuple[str, str]] = [
         ("temporal", "temporal"),
-        ("codex", settings.codex_bin),
         ("launchctl", "launchctl"),
-    ):
+    ]
+    if register_codex:
+        required_binaries.append(("codex", settings.codex_bin))
+    for label, executable in required_binaries:
         resolved = _resolve_binary(label, executable)
         if not resolved:
             errors.append(f"required binary {label!r} is missing: {executable}")
@@ -241,45 +251,54 @@ def _preflight(project_dir: Path, settings: Settings) -> dict[str, str]:
         errors.append(f"dependency lock is missing: {lock_file}")
     skill_source = project_dir / "skills" / SKILL_NAME
     if not _skill_bundle_is_complete(skill_source):
-        errors.append(f"Codex skill bundle is incomplete: {skill_source}")
-    config_file = _config_path()
-    if config_file.exists():
-        try:
-            tomlkit.parse(config_file.read_text(encoding="utf-8"))
-        except Exception as exc:
-            errors.append(f"Codex config is not parseable TOML: {redact_text(exc)}")
-    for target, label in (
+        errors.append(f"Rooster skill bundle is incomplete: {skill_source}")
+    creatable_targets: list[tuple[Path, str]] = [
         (settings.data_dir, "data directory"),
         (settings.log_dir, "log directory"),
         (settings.registry_file, "adapter registry"),
-        (_config_path(), "Codex config"),
-        (_global_skill_path(), "Codex skill registration"),
         (LAUNCH_AGENTS, "LaunchAgents directory"),
-    ):
-        _require_creatable(target, label, errors)
-    skill_path = _global_skill_path()
-    if skill_path.exists() and not skill_path.is_symlink():
-        errors.append(
-            f"Codex skill path exists and is not a managed symlink: {skill_path}"
+    ]
+    if register_codex:
+        config_file = _config_path()
+        if config_file.exists():
+            try:
+                tomlkit.parse(config_file.read_text(encoding="utf-8"))
+            except Exception as exc:
+                errors.append(f"Codex config is not parseable TOML: {redact_text(exc)}")
+        creatable_targets.extend(
+            [
+                (_config_path(), "Codex config"),
+                (_global_skill_path(), "Codex skill registration"),
+            ]
         )
-    elif skill_path.is_symlink():
-        expected = str(_stable_skill_source(settings))
-        if os.readlink(skill_path) != expected:
+        skill_path = _global_skill_path()
+        if skill_path.exists() and not skill_path.is_symlink():
             errors.append(
-                f"Codex skill path points to an unmanaged target: {skill_path}"
+                f"Codex skill path exists and is not a managed symlink: {skill_path}"
             )
+        elif skill_path.is_symlink():
+            expected = str(_stable_skill_source(settings))
+            if os.readlink(skill_path) != expected:
+                errors.append(
+                    f"Codex skill path points to an unmanaged target: {skill_path}"
+                )
+    for target, label in creatable_targets:
+        _require_creatable(target, label, errors)
     if errors:
         raise RuntimeError("preflight failed:\n- " + "\n- ".join(errors))
     return binaries
 
 
 def preflight_install(
-    project_dir: Path | None = None, settings: Settings | None = None
+    project_dir: Path | None = None,
+    settings: Settings | None = None,
+    *,
+    register_codex: bool = True,
 ) -> dict[str, object]:
     """Validate the complete install input without writing any local state."""
     project_dir = (project_dir or source_project_dir()).expanduser().resolve()
     settings = settings or Settings.from_env()
-    binaries = _preflight(project_dir, settings)
+    binaries = _preflight(project_dir, settings, register_codex=register_codex)
     return {
         "ready": True,
         "source_root": str(project_dir),
@@ -287,6 +306,7 @@ def preflight_install(
         "data_dir": str(settings.data_dir),
         "log_dir": str(settings.log_dir),
         "config_file": str(_config_path()),
+        "register_codex": register_codex,
         "binaries": binaries,
     }
 
@@ -352,7 +372,6 @@ def preflight_runtime(settings: Settings | None = None) -> dict[str, object]:
     binaries: dict[str, str] = {"python": sys.executable}
     for label, executable in (
         ("temporal", "temporal"),
-        ("codex", settings.codex_bin),
         ("launchctl", "launchctl"),
     ):
         resolved = _resolve_binary(label, executable)
@@ -360,50 +379,69 @@ def preflight_runtime(settings: Settings | None = None) -> dict[str, object]:
             errors.append(f"required binary {label!r} is missing: {executable}")
         else:
             binaries[label] = resolved
-    if "codex" in binaries:
-        try:
-            version, rendered_version = _read_codex_version(binaries["codex"])
-            binaries["codex_version"] = rendered_version
-            if version < MIN_CODEX_VERSION:
-                errors.append("Codex CLI 0.147.0 or newer is required")
-        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
-            errors.append(redact_text(exc))
 
     config_file = _config_path()
     launcher = settings.launcher
-    try:
-        document = tomlkit.parse(config_file.read_text(encoding="utf-8"))
-        servers = document.get("mcp_servers")
-        entry = servers.get(MCP_NAME) if isinstance(servers, Mapping) else None
-        if not isinstance(entry, Mapping):
-            errors.append(f"global MCP registration {MCP_NAME} is missing")
-        elif (
-            entry.get("command") != str(launcher)
-            or list(entry.get("args", [])) != ["mcp"]
-            or entry.get("enabled", True) is not True
-        ):
-            errors.append("global MCP registration does not target the stable launcher")
-    except (OSError, ValueError) as exc:
-        errors.append(f"Codex config is unavailable or invalid: {redact_text(exc)}")
+    skill_path = _global_skill_path()
+    codex_configured = False
+    if config_file.is_file():
+        try:
+            parsed_cfg = tomlkit.parse(config_file.read_text(encoding="utf-8"))
+            servers = parsed_cfg.get("mcp_servers")
+            codex_configured = isinstance(servers, Mapping) and MCP_NAME in servers
+        except (OSError, ValueError):
+            codex_configured = True
+    if skill_path.exists() or skill_path.is_symlink():
+        codex_configured = True
+
+    codex_resolved = _resolve_binary("codex", settings.codex_bin)
+    if codex_resolved:
+        binaries["codex"] = codex_resolved
+        try:
+            version, rendered_version = _read_codex_version(codex_resolved)
+            binaries["codex_version"] = rendered_version
+            if codex_configured and version < MIN_CODEX_VERSION:
+                errors.append("Codex CLI 0.147.0 or newer is required")
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            if codex_configured:
+                errors.append(redact_text(exc))
+    elif codex_configured:
+        errors.append(f"required binary 'codex' is missing: {settings.codex_bin}")
+
+    if codex_configured:
+        try:
+            document = tomlkit.parse(config_file.read_text(encoding="utf-8"))
+            servers = document.get("mcp_servers")
+            entry = servers.get(MCP_NAME) if isinstance(servers, Mapping) else None
+            if not isinstance(entry, Mapping):
+                errors.append(f"global MCP registration {MCP_NAME} is missing")
+            elif (
+                entry.get("command") != str(launcher)
+                or list(entry.get("args", [])) != ["mcp"]
+                or entry.get("enabled", True) is not True
+            ):
+                errors.append("global MCP registration does not target the stable launcher")
+        except (OSError, ValueError) as exc:
+            errors.append(f"Codex config is unavailable or invalid: {redact_text(exc)}")
+
+        expected_skill_source = _stable_skill_source(settings)
+        if not skill_path.is_symlink():
+            errors.append(f"global Codex skill registration is missing: {skill_path}")
+        elif os.readlink(skill_path) != str(expected_skill_source):
+            errors.append("global Codex skill does not target the stable release path")
+        else:
+            try:
+                resolved_skill = skill_path.resolve(strict=True)
+                expected_resolved = expected_skill_source.resolve(strict=True)
+                if resolved_skill != expected_resolved:
+                    errors.append("global Codex skill resolves outside the active release")
+                elif not _skill_bundle_is_complete(resolved_skill):
+                    errors.append("global Codex skill bundle is incomplete")
+            except OSError as exc:
+                errors.append(f"global Codex skill is unavailable: {redact_text(exc)}")
 
     if not launcher.is_file() or not os.access(launcher, os.X_OK):
         errors.append(f"stable launcher is unavailable: {launcher}")
-    skill_path = _global_skill_path()
-    expected_skill_source = _stable_skill_source(settings)
-    if not skill_path.is_symlink():
-        errors.append(f"global Codex skill registration is missing: {skill_path}")
-    elif os.readlink(skill_path) != str(expected_skill_source):
-        errors.append("global Codex skill does not target the stable release path")
-    else:
-        try:
-            resolved_skill = skill_path.resolve(strict=True)
-            expected_resolved = expected_skill_source.resolve(strict=True)
-            if resolved_skill != expected_resolved:
-                errors.append("global Codex skill resolves outside the active release")
-            elif not _skill_bundle_is_complete(resolved_skill):
-                errors.append("global Codex skill bundle is incomplete")
-        except OSError as exc:
-            errors.append(f"global Codex skill is unavailable: {redact_text(exc)}")
     if errors:
         raise RuntimeError("runtime preflight failed:\n- " + "\n- ".join(errors))
     return {
@@ -568,9 +606,11 @@ def _write_registry(settings: Settings, release_dir: Path) -> None:
         adapters = tomlkit.table()
         document["adapters"] = adapters
     template_root = release_dir / "source" / "rooster" / "templates"
-    builtin_templates: tuple[tuple[str, str, list[str]], ...] = (
-        ("http-json", "http_json.py", []),
-        ("log-regex", "log_regex.py", []),
+    home_root = [str(Path.home().resolve())]
+    any_root = ["/"]
+    builtin_templates: tuple[tuple[str, str, list[str], list[str]], ...] = (
+        ("http-json", "http_json.py", ["ROOSTER_HTTP_ALLOW_PRIVATE"], any_root),
+        ("log-regex", "log_regex.py", [], home_root),
         (
             "jira-issue",
             "jira_issue.py",
@@ -578,18 +618,29 @@ def _write_registry(settings: Settings, release_dir: Path) -> None:
                 "JIRA_URL",
                 "JIRA_PERSONAL_TOKEN",
                 "JIRA_PERSONAL_TOKEN_COMMAND",
+                "ROOSTER_JIRA_ALLOWED_HOSTS",
                 "REQUESTS_CA_BUNDLE",
                 "SSL_CERT_FILE",
             ],
+            any_root,
         ),
-        ("file-change", "file_change.py", []),
+        ("file-change", "file_change.py", [], home_root),
         (
             "github-pr",
             "github_pr.py",
             ["GH_BIN", "GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR"],
+            any_root,
         ),
+        (
+            "github-actions",
+            "github_actions.py",
+            ["GH_BIN", "GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR"],
+            any_root,
+        ),
+        ("process-exit", "process_exit.py", [], home_root),
+        ("endpoint-ready", "endpoint_ready.py", ["ROOSTER_HTTP_ALLOW_PRIVATE"], any_root),
     )
-    for name, filename, env_vars in builtin_templates:
+    for name, filename, env_vars, cwd_roots in builtin_templates:
         executable = template_root / filename
         if not executable.is_file():
             raise RuntimeError(f"built-in adapter template is missing: {executable}")
@@ -597,7 +648,7 @@ def _write_registry(settings: Settings, release_dir: Path) -> None:
         entry = tomlkit.table()
         entry["executable"] = str(executable)
         entry["sha256"] = sha256_file(executable)
-        entry["allowed_cwd_roots"] = [str(Path.home().resolve())]
+        entry["allowed_cwd_roots"] = list(cwd_roots)
         entry["env_vars"] = list(env_vars)
         adapters[name] = entry
     _atomic_text(settings.registry_file, tomlkit.dumps(document), mode=0o600)
@@ -703,8 +754,23 @@ def _plist_payloads(
     for passthrough_var in (
         "JIRA_URL",
         "JIRA_PERSONAL_TOKEN_COMMAND",
+        "ROOSTER_JIRA_ALLOWED_HOSTS",
+        "ROOSTER_HTTP_ALLOW_PRIVATE",
         "REQUESTS_CA_BUNDLE",
         "SSL_CERT_FILE",
+        "ROOSTER_YQL_ALLOWED_PROXIES",
+        "ROOSTER_YQL_DEFAULT_PROXY",
+        "ROOSTER_YQL_ALLOWED_PROXY_SUFFIXES",
+        "ROOSTER_YQL_UI_URL_TEMPLATE",
+        "ROOSTER_YT_BIN",
+        "ROOSTER_CLAUDE_BIN",
+        "ROOSTER_CODEX_BIN",
+        "ROOSTER_CODEX_WAKE_MODE",
+        "ROOSTER_EVENTS_ALLOW_PRIVATE_CALLBACKS",
+        "CODEX_HOME",
+        "CLAUDE_CONFIG_DIR",
+        "GH_BIN",
+        "GH_CONFIG_DIR",
     ):
         val = os.environ.get(passthrough_var)
         if val:
@@ -896,7 +962,7 @@ def _remove_skill_registration(settings: Settings) -> None:
         destination.unlink()
 
 
-def _register_mcp(launcher: Path) -> str | None:
+def _register_mcp(launcher: Path, codex_bin: str | None = None) -> str | None:
     config_file = _config_path()
     config_file.parent.mkdir(parents=True, exist_ok=True)
     backup = None
@@ -930,8 +996,9 @@ def _register_mcp(launcher: Path) -> str | None:
     tomlkit.parse(rendered)
     try:
         _atomic_text(config_file, rendered, mode=0o600)
+        resolved_codex = codex_bin or shutil.which("codex") or "codex"
         result = subprocess.run(
-            [shutil.which("codex") or "codex", "mcp", "get", MCP_NAME, "--json"],
+            [resolved_codex, "mcp", "get", MCP_NAME, "--json"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             timeout=15,
@@ -1068,6 +1135,7 @@ def install_global(
     settings: Settings | None = None,
     *,
     keep_releases: int = DEFAULT_RELEASE_RETENTION,
+    register_codex: bool = True,
 ) -> InstallResult:
     project_dir = (project_dir or source_project_dir()).expanduser().resolve()
     settings = settings or Settings.from_env()
@@ -1078,7 +1146,7 @@ def install_global(
         raise RuntimeError(
             "backend is disabled; explicitly enable it before installing"
         )
-    binaries = _preflight(project_dir, settings)
+    binaries = _preflight(project_dir, settings, register_codex=register_codex)
     migrated_from = migrate_legacy_install(settings)
     digest = source_digest(project_dir)
     release_dir = _copy_release(project_dir, settings, digest)
@@ -1093,11 +1161,12 @@ def install_global(
         _snapshot_file(settings.disabled_marker),
         *(_snapshot_file(path) for path in plist_paths.values()),
     ]
-    skill_snapshot = _snapshot_symlink(_global_skill_path())
+    skill_snapshot = _snapshot_symlink(_global_skill_path()) if register_codex else None
     previous_temporal_loaded = launchd_loaded(TEMPORAL_LABEL)
     previous_worker_loaded = launchd_loaded(WORKER_LABEL)
     settings.ensure_runtime_dirs()
     old_target = _switch_current(settings, release_dir)
+    backup: str | None = None
     try:
         launcher = _write_launcher(settings)
         _write_registry(settings, release_dir)
@@ -1110,15 +1179,17 @@ def install_global(
             raise RuntimeError(
                 f"installed backend failed health check: {status.detail}"
             )
-        _register_skill(settings)
-        backup = _register_mcp(launcher)
+        if register_codex:
+            _register_skill(settings)
+            backup = _register_mcp(launcher, binaries["codex"])
     except Exception as exc:
         _bootout(WORKER_LABEL)
         _bootout(TEMPORAL_LABEL)
         _restore_current(settings, old_target)
         for snapshot in snapshots:
             _restore_file(snapshot)
-        _restore_symlink(skill_snapshot)
+        if skill_snapshot is not None:
+            _restore_symlink(skill_snapshot)
         # Bootstrapping while launchd still unloads fails with EIO; that used to
         # be swallowed and left the previous backend stopped.
         _wait_unloaded((WORKER_LABEL, TEMPORAL_LABEL))
@@ -1152,8 +1223,8 @@ def install_global(
         release_dir=str(release_dir),
         launcher=str(launcher),
         backend_ready=True,
-        mcp_registered=True,
-        skill_registered=True,
+        mcp_registered=register_codex,
+        skill_registered=register_codex,
         config_backup=backup,
         pruned_release_ids=pruned_release_ids,
         reclaimed_bytes=reclaimed_bytes,
@@ -1501,6 +1572,43 @@ def uninstall_global(settings: Settings | None = None) -> None:
         (LAUNCH_AGENTS / f"{label}.plist").unlink(missing_ok=True)
 
 
+def install_codex(settings: Settings | None = None) -> dict[str, object]:
+    """Register Rooster MCP server and skill with Codex without reinstalling backend."""
+    settings = settings or Settings.from_env()
+    launcher = settings.launcher
+    if not launcher.is_file() or not os.access(launcher, os.X_OK):
+        raise RuntimeError(f"Rooster is not installed yet: {launcher}")
+    resolved_codex = _resolve_binary("codex", settings.codex_bin)
+    if not resolved_codex:
+        raise RuntimeError(f"Codex CLI not found: {settings.codex_bin}")
+    version, rendered_version = _read_codex_version(resolved_codex)
+    if version < MIN_CODEX_VERSION:
+        raise RuntimeError(
+            "Codex CLI 0.147.0 or newer is required for App Server wake; "
+            "run `codex update` explicitly"
+        )
+    skill_snapshot = _snapshot_symlink(_global_skill_path())
+    try:
+        _register_skill(settings)
+        backup = _register_mcp(launcher, resolved_codex)
+    except Exception:
+        _restore_symlink(skill_snapshot)
+        raise
+    return {
+        "mcp_registered": True,
+        "codex_version": rendered_version,
+        "mcp_config_file": str(_config_path()),
+        "skill_dir": str(_global_skill_path()),
+        "config_backup": backup,
+    }
+
+
+def uninstall_codex(settings: Settings | None = None) -> None:
+    settings = settings or Settings.from_env()
+    _remove_mcp_registration(launcher=settings.launcher)
+    _remove_skill_registration(settings)
+
+
 def installation_status(settings: Settings | None = None) -> dict[str, object]:
     settings = settings or Settings.from_env()
     status = inspect_backend(settings)
@@ -1511,10 +1619,30 @@ def installation_status(settings: Settings | None = None) -> dict[str, object]:
     if agy_mcp.is_file():
         try:
             doc = json.loads(agy_mcp.read_text(encoding="utf-8"))
-            entry = (doc.get("mcpServers") or {}).get(MCP_NAME) if isinstance(doc, dict) else None
-            agy_mcp_registered = isinstance(entry, dict) and entry.get("command") == str(settings.launcher)
+            entry = (
+                (doc.get("mcpServers") or {}).get(MCP_NAME)
+                if isinstance(doc, dict)
+                else None
+            )
+            agy_mcp_registered = isinstance(entry, dict) and entry.get("command") == str(
+                settings.launcher
+            )
         except (OSError, json.JSONDecodeError):
             agy_mcp_registered = False
+    codex_mcp_registered = False
+    if _config_path().is_file():
+        try:
+            codex_doc = tomlkit.parse(_config_path().read_text(encoding="utf-8"))
+            servers = codex_doc.get("mcp_servers")
+            entry = servers.get(MCP_NAME) if isinstance(servers, Mapping) else None
+            codex_mcp_registered = (
+                isinstance(entry, Mapping)
+                and entry.get("command") == str(settings.launcher)
+                and entry.get("enabled", True) is True
+            )
+        except (OSError, ValueError):
+            codex_mcp_registered = False
+    claude_skill = _claude_skill_path(settings)
     return {
         "backend": status.to_dict(),
         "data_dir": str(settings.data_dir),
@@ -1522,10 +1650,16 @@ def installation_status(settings: Settings | None = None) -> dict[str, object]:
         "registry_file": str(settings.registry_file),
         "registry_exists": settings.registry_file.exists(),
         "mcp_config_file": str(_config_path()),
+        "codex_mcp_registered": codex_mcp_registered,
         "skill_dir": str(_global_skill_path()),
         "skill_registered": (
             _global_skill_path().is_symlink()
             and os.readlink(_global_skill_path()) == str(_stable_skill_source(settings))
+        ),
+        "claude_skill_dir": str(claude_skill),
+        "claude_skill_registered": (
+            claude_skill.is_symlink()
+            and os.readlink(claude_skill) == str(_stable_skill_source(settings))
         ),
         "antigravity_mcp_config_file": str(agy_mcp),
         "antigravity_mcp_registered": agy_mcp_registered,
