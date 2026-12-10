@@ -128,7 +128,7 @@ def test_runtime_preflight_validates_packaged_manifest(
     (project / "pyproject.toml").write_text(
         "[project]\nname='fixture'\n", encoding="utf-8"
     )
-    (project / "requirements.lock.txt").write_text("fastmcp==3.4.4\n", encoding="utf-8")
+    (project / "requirements.lock.txt").write_text("fastmcp==4.2.8\n", encoding="utf-8")
     skill = project / "skills" / "rooster"
     write_skill_bundle(skill)
     digest = source_digest(project)
@@ -171,7 +171,7 @@ def test_runtime_preflight_validates_packaged_manifest(
     monkeypatch.setattr(
         install.metadata,
         "version",
-        lambda package: {"fastmcp": "3.4.4", "temporalio": "1.30.0"}[package],
+        lambda package: {"fastmcp": "4.2.8", "temporalio": "1.38.0"}[package],
     )
 
     result = preflight_runtime(settings)

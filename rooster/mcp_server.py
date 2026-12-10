@@ -104,7 +104,13 @@ def _caller_thread_id() -> str | None:
         request = get_context().request_context
     except RuntimeError:
         request = None
-    meta = request.meta.model_dump() if request and request.meta else {}
+    raw_meta = request.meta if request else None
+    if isinstance(raw_meta, dict):
+        meta = raw_meta
+    elif raw_meta is not None and hasattr(raw_meta, "model_dump"):
+        meta = raw_meta.model_dump()
+    else:
+        meta = {}
     key = "x-codex-turn-metadata"
     if key in meta:
         metadata = meta[key]

@@ -7,7 +7,6 @@ from types import SimpleNamespace
 import pytest
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
-from mcp.types import RequestParams
 
 from rooster.mcp_server import _current_thread_id
 
@@ -109,7 +108,7 @@ def test_explicit_null_metadata_fails_closed(monkeypatch):
     monkeypatch.setattr(
         "rooster.mcp_server.get_context",
         lambda: SimpleNamespace(
-            request_context=SimpleNamespace(meta=RequestParams.Meta(**{KEY: None}))
+            request_context=SimpleNamespace(meta={KEY: None})
         ),
     )
     with pytest.raises(ToolError, match="context"):

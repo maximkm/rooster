@@ -338,7 +338,7 @@ def preflight_runtime(settings: Settings | None = None) -> dict[str, object]:
             errors.append("runtime interpreter is outside the active release venv")
 
     dependencies: dict[str, str] = {}
-    for package, expected in (("fastmcp", "3.4.4"), ("temporalio", "1.30.0")):
+    for package, expected in (("fastmcp", "4.2.8"), ("temporalio", "1.38.0")):
         try:
             actual = metadata.version(package)
             dependencies[package] = actual

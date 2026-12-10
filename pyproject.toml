@@ -31,10 +31,10 @@ classifiers = [
   "Topic :: System :: Monitoring",
 ]
 dependencies = [
-  "fastmcp==3.4.4",
-  "platformdirs==4.10.0",
-  "temporalio==1.30.0",
-  "tomlkit==0.14.0",
+  "fastmcp==4.2.8",
+  "platformdirs==4.14.10",
+  "temporalio==1.38.0",
+  "tomlkit==0.15.3",
 ]
 
 [project.urls]
