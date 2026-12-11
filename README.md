@@ -138,9 +138,11 @@ rooster watch pid train-job 48192 --log-file logs/train.log
 rooster watch ready postgres localhost:5432 --json
 ```
 
-**Built-in catalog:** GitHub Actions · GitHub PR · Jira Issue · Local Process (PID) · TCP/HTTP Endpoint · Git Remote Ref · Kubernetes Job/Pod · Local Log Regex · File/Path Change · HTTP JSON · YQL Query — plus `rooster watch cmd` for arbitrary read-only CLI probes and custom hash-pinned JSON adapters.
+**Built-in catalog:** GitHub Actions · GitHub PR · Jira Issue · Local Process (PID) · TCP/HTTP Endpoint · Git Remote Ref · Kubernetes Job/Pod · Local Log Regex · File/Path Change · HTTP JSON · YQL Query — plus `rooster watch cmd` for arbitrary read-only CLI probes.
 
-👉 **[Task-oriented Triggers Guide & Full Reference →](docs/triggers.md)**
+**Not in the list? Add any source in 60 seconds:** every trigger is just a tiny **stdin JSON → stdout JSON** script (Python, Bash, Go, anything). Scaffold one with `rooster adapter init`, hash-pin it with `rooster adapter register` — or simply ask your agent to write a trigger for Slurm, Linear, Airflow, GitLab, or your internal API.
+
+👉 **[Triggers Guide](docs/triggers.md)** · **[Build a Custom Trigger (60s) →](docs/custom-triggers.md)**
 
 ---
 
@@ -179,7 +181,7 @@ rooster doctor              # inspect services, worker heartbeat, and agent link
 - **Fail-closed security:** No inline credentials in monitor configs; hash-pinned `adapters.toml` (`shell=False`); SSRF & redirect blocking in HTTP/Jira/MCP Events; workspace sandboxing for local file/log/process triggers. See [SECURITY.md](SECURITY.md).
 - **Observability:** Local Temporal Web UI at `http://127.0.0.1:8233` and Prometheus metrics at `http://127.0.0.1:9466/metrics`.
 - **Measured macOS footprint:** `rooster mcp` init ~0.9s; idle `rooster worker` 0.0% CPU / ~69 MiB RSS; idle local Temporal dev server ~0.6% CPU / ~196 MiB RSS; `rooster watch` uses 0 background daemons.
-- **Full docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [docs/triggers.md](docs/triggers.md) · [docs/mcp-events.md](docs/mcp-events.md) · [docs/runbook.md](docs/runbook.md) · [SECURITY.md](SECURITY.md) · [CONTRIBUTING.md](CONTRIBUTING.md)
+- **Full docs:** [ARCHITECTURE.md](ARCHITECTURE.md) · [docs/triggers.md](docs/triggers.md) · [docs/custom-triggers.md](docs/custom-triggers.md) · [docs/mcp-events.md](docs/mcp-events.md) · [docs/runbook.md](docs/runbook.md) · [SECURITY.md](SECURITY.md) · [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ### Development
 ```bash
