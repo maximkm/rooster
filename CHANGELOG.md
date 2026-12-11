@@ -15,14 +15,19 @@ All notable changes to Rooster (formerly Codex Monitor) are recorded here.
   - Network-only built-in adapters (`http-json`, `jira-issue`, `github-pr`, `github-actions`, `endpoint-ready`) allow `workspace_cwd = "/"` for GUI MCP hosts; forward operator env vars in `dev.rooster.worker.plist`; fix `source_project_dir()` inside installed wheel releases.
 - **New built-in triggers (zero extra dependencies):**
   - `github-actions` (`create_github_actions_monitor`, `rooster watch ci`, `rooster.github.actions.finished`)
-  - `process-exit` (`create_process_monitor`, `rooster watch pid`, `rooster.process.exited`)
+  - `process-exit` (`create_process_monitor`, `rooster watch pid`, `rooster.process.exited`, with PID-reuse & zombie `Z` detection)
   - `endpoint-ready` (`create_endpoint_monitor`, `rooster watch ready`, `rooster.endpoint.ready`)
+  - `git-ref` (`create_git_monitor`, `rooster watch git`, `rooster.git.ref.updated`)
+  - `k8s-job` (`create_k8s_monitor`, `rooster watch k8s`, `rooster.k8s.resource.ready`)
+- **CLI UX & Cross-platform `watch`:**
+  - Built-in `rooster watch` triggers work out of the box on **Linux and macOS** without `adapters.toml` or Temporal (Temporal worker & MCP keep strict fail-closed `adapters.toml` pinning).
+  - Added `--json` output flag to `rooster watch`, plus operator CLI commands `rooster ls [--all] [--json]`, `rooster pause|resume|cancel <id-prefix>`, `rooster self-test`, and `ROOSTER_CODEX_WAKE_MODE=app-server` opt-in for CLI-only Codex users.
+  - Added `SECURITY.md`, `docs/mcp-events.md`, GitHub issue/PR templates, and `.github/workflows/ci.yml`.
 - **Runtime reliability:**
   - Non-blocking `rooster mcp` startup (`mcp.run(show_banner=False)` without blocking `ensure_backend()` before `initialize`) and `asyncio.to_thread` offloading in `monitor_context` / `doctor`.
   - `WakeDispatcherWorkflow` fails fast on permanent `DELIVERY_FAILED` behind a replay-safe `workflow.patched("dispatcher-fail-fast-v1")` guard.
   - `list_monitor_states` uses Temporal visibility filtering (`WorkflowType = "codex-monitor.v1.MonitorWorkflow"`) and handles `PAUSED` executions.
   - Fix orphan-claim requeue race in `antigravity_transport.py` / `claude_transport.py`, socket FD leak in `desktop_ipc.py`, UTF-8 overlap boundary in `log_regex.py`, and safe `yql.py` UI template formatting.
-  - Add GitHub Actions CI workflow (`.github/workflows/ci.yml`).
 
 ## 0.7.0 — 2026-12-08
 

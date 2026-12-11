@@ -57,9 +57,15 @@ rooster = "rooster.cli:main"
 rooster-mcp = "rooster.mcp_server:main"
 rooster-worker = "rooster.worker:main"
 
-[tool.setuptools.packages.find]
-where = ["."]
-include = ["rooster*"]
+[tool.setuptools]
+packages = ["rooster", "rooster.adapters", "rooster._templates"]
+
+[tool.setuptools.package-dir]
+"rooster" = "rooster"
+"rooster._templates" = "templates"
+
+[tool.setuptools.package-data]
+"rooster._templates" = ["*.py"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

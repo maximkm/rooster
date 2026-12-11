@@ -66,6 +66,20 @@ def monitor_preset_catalog() -> list[dict[str, Any]]:
             "defaults": {"expected_status": [200], "poll_interval_sec": 15},
         },
         {
+            "name": "git-ref",
+            "tool": "create_git_monitor",
+            "use_when": "A Git remote branch or tag should wake this task on a new commit, tag creation, or expected SHA (works with GitHub, GitLab, Bitbucket, or any Git remote via `git ls-remote`).",
+            "required": ["ref"],
+            "defaults": {"remote": "origin", "mode": "changed", "poll_interval_sec": 30},
+        },
+        {
+            "name": "k8s-job",
+            "tool": "create_k8s_monitor",
+            "use_when": "A Kubernetes Job or Pod should wake this task on completion, failure, Ready condition, or CrashLoopBackOff/ImagePullBackOff anomaly (via local `kubectl`).",
+            "required": ["name"],
+            "defaults": {"kind": "job", "namespace": "default", "wait_ready": False, "poll_interval_sec": 30},
+        },
+        {
             "name": "local-log-regex",
             "tool": "create_log_monitor",
             "use_when": "A local UTF-8 log should wake this task after an explicit success, failure, cancellation, or anomaly regex matches.",
@@ -539,4 +553,122 @@ def build_endpoint_ready_config(
     }
     if body_regex is not None:
         config["body_regex"] = body_regex
+    return config
+
+
+def build_git_ref_config(
+    *,
+    ref: str,
+    remote: str = "origin",
+    mode: str = "changed",
+    expected_sha: str | None = None,
+    timeout_sec: int = 12,
+    label: str | None = None,
+) -> dict[str, Any]:
+    """Build the built-in Git remote ref adapter config."""
+    import re
+    from urllib.parse import urlsplit
+
+    if (
+        not isinstance(remote, str)
+        or not remote.strip()
+        or len(remote) > 300
+        or remote.strip().startswith("-")
+        or any(ord(c) < 32 or ord(c) == 127 for c in remote)
+    ):
+        raise ValueError("remote must be a safe non-empty remote name or URL")
+    remote_clean = remote.strip()
+    stripped_ipv6 = re.sub(r"\[[0-9a-fA-F:]+\]", "", remote_clean)
+    if "::" in stripped_ipv6:
+        raise ValueError("remote must not use Git remote helper '::' syntax")
+    if "://" in remote_clean:
+        parsed = urlsplit(remote_clean)
+        if parsed.scheme.lower() not in {"https", "http", "ssh", "git", "file"}:
+            raise ValueError("remote URL scheme must be https, http, ssh, git, or file")
+        if parsed.password is not None or (
+            parsed.username is not None and parsed.scheme.lower() != "ssh"
+        ):
+            raise ValueError("remote URL must not contain inline credentials")
+    elif "@" in remote_clean and ":" in remote_clean.split("@", 1)[0]:
+        raise ValueError("remote must not contain inline credentials")
+    if (
+        not isinstance(ref, str)
+        or not re.fullmatch(r"[A-Za-z0-9._/@{}-]{1,200}", ref.strip())
+        or ref.strip().startswith("-")
+        or ".." in ref
+    ):
+        raise ValueError("ref must be a safe non-empty Git ref")
+    if mode not in {"changed", "exists", "matches"}:
+        raise ValueError("mode must be one of changed, exists, matches")
+    if mode == "matches":
+        if not isinstance(expected_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{7,40}", expected_sha.strip()):
+            raise ValueError("expected_sha must be a 7-40 hex SHA for mode='matches'")
+    elif expected_sha is not None and (
+        not isinstance(expected_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{7,40}", expected_sha.strip())
+    ):
+        raise ValueError("expected_sha must be a 7-40 hex SHA when provided")
+    if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, int) or not 1 <= timeout_sec <= 15:
+        raise ValueError("timeout_sec must be an integer between 1 and 15")
+    ref_clean = ref.strip()
+    config: dict[str, Any] = {
+        "remote": remote_clean,
+        "ref": ref_clean,
+        "mode": mode,
+        "timeout_sec": timeout_sec,
+        "label": _normalize_label(label, ref_clean[:MAX_LABEL_CHARS]),
+    }
+    if expected_sha is not None:
+        config["expected_sha"] = expected_sha.strip()
+    return config
+
+
+def build_k8s_job_config(
+    *,
+    name: str,
+    kind: str = "job",
+    namespace: str = "default",
+    context: str | None = None,
+    wait_ready: bool = False,
+    timeout_sec: int = 12,
+    label: str | None = None,
+) -> dict[str, Any]:
+    """Build the built-in Kubernetes Job/Pod adapter config."""
+    import re
+
+    k8s_re = re.compile(r"^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$")
+    if not isinstance(kind, str) or kind.lower() not in {"job", "pod"}:
+        raise ValueError("kind must be 'job' or 'pod'")
+    if not isinstance(name, str) or not (1 <= len(name.strip()) <= 253) or not k8s_re.fullmatch(name.strip()):
+        raise ValueError("name must be a valid Kubernetes resource name")
+    if (
+        not isinstance(namespace, str)
+        or not (1 <= len(namespace.strip()) <= 63)
+        or not k8s_re.fullmatch(namespace.strip())
+    ):
+        raise ValueError("namespace must be a valid Kubernetes namespace name")
+    if context is not None and (
+        not isinstance(context, str)
+        or not context.strip()
+        or len(context) > 200
+        or context.strip().startswith("-")
+        or any(ord(c) < 32 or ord(c) == 127 for c in context)
+    ):
+        raise ValueError("context must be a safe non-empty string")
+    if not isinstance(wait_ready, bool):
+        raise ValueError("wait_ready must be a boolean")
+    if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, int) or not 1 <= timeout_sec <= 15:
+        raise ValueError("timeout_sec must be an integer between 1 and 15")
+    clean_kind = kind.lower()
+    clean_name = name.strip()
+    clean_ns = namespace.strip()
+    config: dict[str, Any] = {
+        "kind": clean_kind,
+        "name": clean_name,
+        "namespace": clean_ns,
+        "wait_ready": wait_ready,
+        "timeout_sec": timeout_sec,
+        "label": _normalize_label(label, f"{clean_ns}/{clean_kind}/{clean_name}"[:MAX_LABEL_CHARS]),
+    }
+    if context is not None:
+        config["context"] = context.strip()
     return config

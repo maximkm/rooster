@@ -639,6 +639,8 @@ def _write_registry(settings: Settings, release_dir: Path) -> None:
         ),
         ("process-exit", "process_exit.py", [], home_root),
         ("endpoint-ready", "endpoint_ready.py", ["ROOSTER_HTTP_ALLOW_PRIVATE"], any_root),
+        ("git-ref", "git_ref.py", ["GIT_BIN", "SSH_AUTH_SOCK"], home_root),
+        ("k8s-job", "k8s_job.py", ["KUBECTL_BIN", "KUBECONFIG"], any_root),
     )
     for name, filename, env_vars, cwd_roots in builtin_templates:
         executable = template_root / filename
@@ -771,6 +773,9 @@ def _plist_payloads(
         "CLAUDE_CONFIG_DIR",
         "GH_BIN",
         "GH_CONFIG_DIR",
+        "GIT_BIN",
+        "KUBECTL_BIN",
+        "KUBECONFIG",
     ):
         val = os.environ.get(passthrough_var)
         if val:

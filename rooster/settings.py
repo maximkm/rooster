@@ -145,9 +145,9 @@ class Settings:
 
     @property
     def codex_wake_mode(self) -> str:
-        """`steer` (default): inject into a running Desktop turn; `queue`: wait."""
+        """`steer` (default): Desktop steer/queue; `queue`: Desktop queue only; `app-server`: direct App Server (CLI-only)."""
         mode = (_env("CODEX_WAKE_MODE") or "steer").strip().lower()
-        return mode if mode in {"steer", "queue"} else "steer"
+        return mode if mode in {"steer", "queue", "app-server"} else "steer"
 
     @property
     def launcher(self) -> Path:

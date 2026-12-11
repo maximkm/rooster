@@ -51,10 +51,12 @@ from .models import (
 from .presets import (
     build_endpoint_ready_config,
     build_file_change_config,
+    build_git_ref_config,
     build_github_actions_config,
     build_github_pr_config,
     build_http_json_config,
     build_jira_issue_config,
+    build_k8s_job_config,
     build_log_regex_config,
     build_process_exit_config,
 )
@@ -343,6 +345,51 @@ def event_catalog() -> list[dict[str, Any]]:
                     "poll_interval_sec": {"type": "integer", "default": 15},
                 },
                 "required": ["subject_id", "pid"],
+                "additionalProperties": False,
+            },
+            "payloadSchema": _BASE_PAYLOAD_SCHEMA,
+        },
+        {
+            "name": "rooster.git.ref.updated",
+            "description": (
+                "Fires when a Git remote branch or tag receives a new commit, appears, or matches a SHA."
+            ),
+            "delivery": ["webhook"],
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ref": {"type": "string"},
+                    "remote": {"type": "string", "default": "origin"},
+                    "mode": {
+                        "type": "string",
+                        "enum": ["changed", "exists", "matches"],
+                        "default": "changed",
+                    },
+                    "expected_sha": {"type": "string"},
+                    "poll_interval_sec": {"type": "integer", "default": 30},
+                },
+                "required": ["ref"],
+                "additionalProperties": False,
+            },
+            "payloadSchema": _BASE_PAYLOAD_SCHEMA,
+        },
+        {
+            "name": "rooster.k8s.resource.ready",
+            "description": (
+                "Fires when a Kubernetes Job or Pod finishes, becomes Ready, fails, or hits CrashLoopBackOff."
+            ),
+            "delivery": ["webhook"],
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "kind": {"type": "string", "enum": ["job", "pod"], "default": "job"},
+                    "namespace": {"type": "string", "default": "default"},
+                    "context": {"type": "string"},
+                    "wait_ready": {"type": "boolean", "default": False},
+                    "poll_interval_sec": {"type": "integer", "default": 30},
+                },
+                "required": ["name"],
                 "additionalProperties": False,
             },
             "payloadSchema": _BASE_PAYLOAD_SCHEMA,
@@ -909,6 +956,34 @@ def build_monitor_spec_for_event(
             log_file=arguments.get("log_file"),
         )
         adapter_type, adapter_name = "json", "process-exit"
+    elif event_name == "rooster.git.ref.updated":
+        ref = arguments.get("ref")
+        if not isinstance(ref, str):
+            raise McpEventsError(INVALID_PARAMS_ERROR_CODE, "ref is required")
+        remote = arguments.get("remote", "origin")
+        config = build_git_ref_config(
+            ref=ref,
+            remote=remote,
+            mode=arguments.get("mode", "changed"),
+            expected_sha=arguments.get("expected_sha"),
+        )
+        subject_id = f"{str(remote).strip()}:{ref.strip()}"[:120]
+        adapter_type, adapter_name = "json", "git-ref"
+    elif event_name == "rooster.k8s.resource.ready":
+        name = arguments.get("name")
+        if not isinstance(name, str):
+            raise McpEventsError(INVALID_PARAMS_ERROR_CODE, "name is required")
+        kind = arguments.get("kind", "job")
+        namespace = arguments.get("namespace", "default")
+        config = build_k8s_job_config(
+            name=name,
+            kind=kind,
+            namespace=namespace,
+            context=arguments.get("context"),
+            wait_ready=arguments.get("wait_ready", False),
+        )
+        subject_id = f"{str(namespace).strip()}/{str(kind).lower()}/{name.strip()}"[:120]
+        adapter_type, adapter_name = "json", "k8s-job"
     elif event_name == "rooster.yql.query.finished":
         query_id = arguments.get("query_id")
         if not isinstance(query_id, str) or not query_id.strip():

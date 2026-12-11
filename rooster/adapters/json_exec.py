@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 from .. import ADAPTER_PROTOCOL
@@ -48,18 +49,107 @@ def _adapter_env(entry_env_vars: tuple[str, ...]) -> dict[str, str]:
     return result
 
 
+BUILTIN_WATCH_TEMPLATES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "http-json": ("http_json.py", ("ROOSTER_HTTP_ALLOW_PRIVATE",)),
+    "log-regex": ("log_regex.py", ()),
+    "jira-issue": (
+        "jira_issue.py",
+        (
+            "JIRA_URL",
+            "JIRA_PERSONAL_TOKEN",
+            "JIRA_PERSONAL_TOKEN_COMMAND",
+            "ROOSTER_JIRA_ALLOWED_HOSTS",
+            "REQUESTS_CA_BUNDLE",
+            "SSL_CERT_FILE",
+        ),
+    ),
+    "file-change": ("file_change.py", ()),
+    "github-pr": (
+        "github_pr.py",
+        ("GH_BIN", "GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR"),
+    ),
+    "github-actions": (
+        "github_actions.py",
+        ("GH_BIN", "GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR"),
+    ),
+    "process-exit": ("process_exit.py", ()),
+    "endpoint-ready": ("endpoint_ready.py", ("ROOSTER_HTTP_ALLOW_PRIVATE",)),
+    "git-ref": ("git_ref.py", ("GIT_BIN", "SSH_AUTH_SOCK")),
+    "k8s-job": ("k8s_job.py", ("KUBECTL_BIN", "KUBECONFIG")),
+}
+
+
+def _resolve_builtin_watch_adapter(
+    adapter_name: str, workspace_cwd: Path
+) -> tuple[list[str], Path, tuple[str, ...]] | None:
+    meta = BUILTIN_WATCH_TEMPLATES.get(adapter_name)
+    if meta is None:
+        return None
+    filename, env_vars = meta
+    from ..install import source_project_dir
+
+    candidates = (
+        source_project_dir() / "templates" / filename,
+        Path(__file__).resolve().parents[1] / "_templates" / filename,
+    )
+    candidate = next((p.resolve() for p in candidates if p.is_file()), None)
+    if candidate is None:
+        return None
+    resolved_cwd = workspace_cwd.resolve(strict=True)
+    if not resolved_cwd.is_dir():
+        raise ValueError(f"workspace_cwd is not an existing directory: {workspace_cwd}")
+    return [sys.executable, str(candidate)], resolved_cwd, env_vars
+
+
 def _invoke(
     request: ObserveRequest,
     *,
     phase: str,
     settings: Settings,
+    allow_builtin_fallback: bool = False,
 ) -> Observation:
     registry = AdapterRegistry(settings.registry_file)
-    try:
-        entry = registry.get(request.spec.adapter_name)
-        executable, workspace_cwd = entry.verify(Path(request.spec.workspace_cwd))
-    except (OSError, ValueError) as exc:
-        raise AdapterSecurityError(redact_text(exc)) from exc
+    argv: list[str]
+    env_vars: tuple[str, ...]
+    adapter_label = request.spec.adapter_name
+    entry = None
+    if settings.registry_file.exists():
+        try:
+            entries = registry.read()
+        except (OSError, ValueError) as exc:
+            raise AdapterSecurityError(redact_text(exc)) from exc
+        entry = entries.get(request.spec.adapter_name)
+
+    if entry is not None:
+        # Registered adapter: integrity (sha256) and workspace root checks are
+        # strictly fail-closed and NEVER fall back.
+        try:
+            executable, workspace_cwd = entry.verify(Path(request.spec.workspace_cwd))
+        except (OSError, ValueError) as exc:
+            raise AdapterSecurityError(redact_text(exc)) from exc
+        argv = [str(executable)]
+        env_vars = entry.env_vars
+        adapter_label = entry.name
+    elif allow_builtin_fallback:
+        try:
+            fallback = _resolve_builtin_watch_adapter(
+                request.spec.adapter_name, Path(request.spec.workspace_cwd)
+            )
+        except (OSError, ValueError) as fb_exc:
+            raise AdapterSecurityError(redact_text(fb_exc)) from fb_exc
+        if fallback is None:
+            raise AdapterSecurityError(
+                f"adapter {request.spec.adapter_name!r} is not registered"
+            )
+        argv, workspace_cwd, env_vars = fallback
+    else:
+        if not settings.registry_file.exists():
+            raise AdapterSecurityError(
+                f"adapter registry is missing: {settings.registry_file}"
+            )
+        raise AdapterSecurityError(
+            f"adapter {request.spec.adapter_name!r} is not registered"
+        )
 
     payload = {
         "protocol": ADAPTER_PROTOCOL,
@@ -73,33 +163,35 @@ def _invoke(
     }
     settings.ensure_runtime_dirs()
     result = run_capped_process(
-        [str(executable)],
+        argv,
         input_bytes=json.dumps(payload, ensure_ascii=False, sort_keys=True).encode(
             "utf-8"
         ),
         cwd=settings.adapter_runtime_dir,
-        env=_adapter_env(entry.env_vars),
+        env=_adapter_env(env_vars),
         timeout_sec=MAX_ADAPTER_RUNTIME_SEC,
     )
     if result.timed_out:
         raise AdapterError(
-            f"adapter {entry.name!r} exceeded {MAX_ADAPTER_RUNTIME_SEC}s"
+            f"adapter {adapter_label!r} exceeded {MAX_ADAPTER_RUNTIME_SEC}s"
         )
     if result.output_exceeded:
-        raise AdapterError(f"adapter {entry.name!r} exceeded the 64 KiB output limit")
+        raise AdapterError(
+            f"adapter {adapter_label!r} exceeded the 64 KiB output limit"
+        )
     if result.returncode != 0:
         detail = redact_text(
             result.stderr.decode("utf-8", errors="replace"), limit=2000
         )
         raise AdapterError(
-            f"adapter {entry.name!r} exited {result.returncode}: {detail}"
+            f"adapter {adapter_label!r} exited {result.returncode}: {detail}"
         )
     try:
         decoded = result.stdout.decode("utf-8")
         response = json.loads(decoded)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise AdapterError(
-            f"adapter {entry.name!r} returned invalid UTF-8 JSON"
+            f"adapter {adapter_label!r} returned invalid UTF-8 JSON"
         ) from exc
     if not isinstance(response, dict):
         raise AdapterError("adapter response must be one JSON object")
@@ -157,9 +249,29 @@ def _invoke(
     )
 
 
-def preflight_json_adapter(request: ObserveRequest, settings: Settings) -> Observation:
-    return _invoke(request, phase="validate", settings=settings)
+def preflight_json_adapter(
+    request: ObserveRequest,
+    settings: Settings,
+    *,
+    allow_builtin_fallback: bool = False,
+) -> Observation:
+    return _invoke(
+        request,
+        phase="validate",
+        settings=settings,
+        allow_builtin_fallback=allow_builtin_fallback,
+    )
 
 
-def observe_json_adapter(request: ObserveRequest, settings: Settings) -> Observation:
-    return _invoke(request, phase="observe", settings=settings)
+def observe_json_adapter(
+    request: ObserveRequest,
+    settings: Settings,
+    *,
+    allow_builtin_fallback: bool = False,
+) -> Observation:
+    return _invoke(
+        request,
+        phase="observe",
+        settings=settings,
+        allow_builtin_fallback=allow_builtin_fallback,
+    )

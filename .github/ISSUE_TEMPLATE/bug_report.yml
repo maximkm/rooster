@@ -1,0 +1,28 @@
+name: Bug Report
+description: Report a bug in Rooster, an adapter, or an agent integration
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: agent
+    attributes:
+      label: Coding Agent / Client
+      options:
+        - Antigravity (Gemini)
+        - Codex Desktop / CLI
+        - Claude Code
+        - MCP Events (HTTP)
+        - CLI only (`rooster watch`)
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `rooster doctor` or `rooster self-test`
+      render: json

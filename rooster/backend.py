@@ -8,6 +8,7 @@ import math
 import os
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import asdict, dataclass
@@ -99,13 +100,18 @@ def worker_up(settings: Settings) -> bool:
 
 
 def launchd_loaded(label: str) -> bool:
-    result = subprocess.run(
-        ["/bin/launchctl", "print", f"gui/{os.getuid()}/{label}"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        timeout=5,
-        check=False,
-    )
+    if sys.platform != "darwin":
+        return False
+    try:
+        result = subprocess.run(
+            ["/bin/launchctl", "print", f"gui/{os.getuid()}/{label}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except OSError:
+        return False
     return result.returncode == 0
 
 

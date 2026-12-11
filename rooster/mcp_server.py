@@ -41,10 +41,12 @@ from .models import MonitorSpec, ObserveRequest
 from .presets import (
     build_endpoint_ready_config,
     build_file_change_config,
+    build_git_ref_config,
     build_github_actions_config,
     build_github_pr_config,
     build_http_json_config,
     build_jira_issue_config,
+    build_k8s_job_config,
     build_log_regex_config,
     build_process_exit_config,
     monitor_preset_catalog,
@@ -257,6 +259,20 @@ def _wake_transport_snapshot(
     except OSError as exc:
         codex_version = redact_text(exc)
     desktop_probe = probe_desktop_ipc(settings, thread_id)
+    if settings.codex_wake_mode == "app-server":
+        return {
+            "mode": "app-server",
+            "codex_version": codex_version,
+            "originator": originator,
+            "desktop_active_writer_supported": False,
+            "desktop_ipc": desktop_probe.to_dict(),
+            "app_server_fallback": True,
+            "ready": True,
+            "detail": (
+                "ROOSTER_CODEX_WAKE_MODE=app-server: wakes resume directly via Codex App Server "
+                "(explicit CLI-only mode)"
+            ),
+        }
     desktop_owner_ready = (
         desktop_probe.owner_present is True and desktop_probe.queue_state_ready
     )
@@ -803,6 +819,80 @@ async def create_endpoint_monitor(
     return await _create_json_monitor(
         adapter_name="endpoint-ready",
         subject_id=subject_id,
+        config=config,
+        poll_interval_sec=poll_interval_sec,
+        deadline_at=deadline_at,
+        generation=generation,
+        target_thread_id=target_thread_id,
+    )
+
+
+@mcp.tool(annotations=CONTROL)
+async def create_git_monitor(
+    ref: str,
+    remote: str = "origin",
+    mode: str = "changed",
+    expected_sha: str | None = None,
+    timeout_sec: int = 12,
+    label: str | None = None,
+    poll_interval_sec: int = 30,
+    deadline_at: str | None = None,
+    generation: int = 1,
+    target_thread_id: str | None = None,
+) -> dict[str, Any]:
+    """Preset: watch a Git remote branch or tag for new commits, tag creation, or expected SHA."""
+    try:
+        config = build_git_ref_config(
+            ref=ref,
+            remote=remote,
+            mode=mode,
+            expected_sha=expected_sha,
+            timeout_sec=timeout_sec,
+            label=label,
+        )
+    except ValueError as exc:
+        _fail(str(exc))
+    return await _create_json_monitor(
+        adapter_name="git-ref",
+        subject_id=f"{remote.strip()}:{ref.strip()}"[:120],
+        config=config,
+        poll_interval_sec=poll_interval_sec,
+        deadline_at=deadline_at,
+        generation=generation,
+        target_thread_id=target_thread_id,
+    )
+
+
+@mcp.tool(annotations=CONTROL)
+async def create_k8s_monitor(
+    name: str,
+    kind: str = "job",
+    namespace: str = "default",
+    context: str | None = None,
+    wait_ready: bool = False,
+    timeout_sec: int = 12,
+    label: str | None = None,
+    poll_interval_sec: int = 30,
+    deadline_at: str | None = None,
+    generation: int = 1,
+    target_thread_id: str | None = None,
+) -> dict[str, Any]:
+    """Preset: watch a Kubernetes Job or Pod for completion, Ready state, failure, or CrashLoopBackOff."""
+    try:
+        config = build_k8s_job_config(
+            name=name,
+            kind=kind,
+            namespace=namespace,
+            context=context,
+            wait_ready=wait_ready,
+            timeout_sec=timeout_sec,
+            label=label,
+        )
+    except ValueError as exc:
+        _fail(str(exc))
+    return await _create_json_monitor(
+        adapter_name="k8s-job",
+        subject_id=f"{namespace.strip()}/{kind.lower()}/{name.strip()}"[:120],
         config=config,
         poll_interval_sec=poll_interval_sec,
         deadline_at=deadline_at,

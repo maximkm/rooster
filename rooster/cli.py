@@ -46,8 +46,15 @@ def _adapter_init(template_name: str, destination: Path) -> None:
         "github-actions": "github_actions.py",
         "process-exit": "process_exit.py",
         "endpoint-ready": "endpoint_ready.py",
+        "git-ref": "git_ref.py",
+        "k8s-job": "k8s_job.py",
     }
-    source = source_project_dir() / "templates" / templates[template_name]
+    filename = templates[template_name]
+    candidates = (
+        source_project_dir() / "templates" / filename,
+        Path(__file__).resolve().parent / "_templates" / filename,
+    )
+    source = next((p for p in candidates if p.is_file()), candidates[0])
     destination = destination.expanduser().resolve()
     if destination.exists():
         raise RuntimeError(f"refusing to overwrite existing file: {destination}")
@@ -103,6 +110,12 @@ def _add_watch_parser(sub: argparse._SubParsersAction) -> None:
     common.add_argument("--interval", type=int, default=30, help="poll seconds")
     common.add_argument("--for", dest="duration", default="24h", help="e.g. 90m, 6h")
     common.add_argument("--label", help="short name shown in the wake event")
+    common.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_output",
+        help="emit the terminal event as JSON instead of a wake prompt",
+    )
     watch = sub.add_parser(
         "watch",
         help="poll one source in the foreground (no Temporal) and exit with one event",
@@ -218,15 +231,36 @@ def _add_watch_parser(sub: argparse._SubParsersAction) -> None:
     )
     ready.add_argument("--body-regex")
 
+    git_w = kinds.add_parser(
+        "git", parents=[common], help="Git remote branch or tag update"
+    )
+    git_w.add_argument("ref", help="branch or tag ref (e.g. main, refs/tags/v1.0.0)")
+    git_w.add_argument("--remote", default="origin")
+    git_w.add_argument(
+        "--mode", choices=["changed", "exists", "matches"], default="changed"
+    )
+    git_w.add_argument("--expected-sha")
+
+    k8s_w = kinds.add_parser(
+        "k8s", parents=[common], help="Kubernetes Job or Pod lifecycle via kubectl"
+    )
+    k8s_w.add_argument("name", help="Job or Pod resource name")
+    k8s_w.add_argument("--kind", choices=["job", "pod"], default="job")
+    k8s_w.add_argument("--namespace", "-n", default="default")
+    k8s_w.add_argument("--context")
+    k8s_w.add_argument("--wait-ready", action="store_true")
+
 
 def _watch_target(args: argparse.Namespace):
     from .presets import (
         build_endpoint_ready_config,
         build_file_change_config,
+        build_git_ref_config,
         build_github_actions_config,
         build_github_pr_config,
         build_http_json_config,
         build_jira_issue_config,
+        build_k8s_job_config,
         build_log_regex_config,
         build_process_exit_config,
     )
@@ -354,12 +388,39 @@ def _watch_target(args: argparse.Namespace):
             label=args.label,
         )
         return WatchTarget("json", "endpoint-ready", args.subject_id, config)
+    if args.watch_kind == "git":
+        config = build_git_ref_config(
+            ref=args.ref,
+            remote=args.remote,
+            mode=args.mode,
+            expected_sha=args.expected_sha,
+            label=args.label,
+        )
+        return WatchTarget(
+            "json", "git-ref", f"{args.remote.strip()}:{args.ref.strip()}"[:120], config
+        )
+    if args.watch_kind == "k8s":
+        config = build_k8s_job_config(
+            name=args.name,
+            kind=args.kind,
+            namespace=args.namespace,
+            context=args.context,
+            wait_ready=args.wait_ready,
+            label=args.label,
+        )
+        return WatchTarget(
+            "json",
+            "k8s-job",
+            f"{args.namespace.strip()}/{args.kind.lower()}/{args.name.strip()}"[:120],
+            config,
+        )
     config = json.loads(args.config)
     return WatchTarget("json", args.adapter_name, args.subject_id, config)
 
 
 def _watch(args: argparse.Namespace) -> int:
-    from .adapters import observe, preflight_json_adapter
+    from .adapters import observe
+    from .adapters.json_exec import observe_json_adapter, preflight_json_adapter
     from .models import ObserveRequest
     from .watch import build_spec, observe_command, parse_duration, run_watch
 
@@ -370,16 +431,179 @@ def _watch(args: argparse.Namespace) -> int:
         duration=parse_duration(args.duration),
         workspace_cwd=Path.cwd(),
     )
+    allow_builtin = args.watch_kind != "json"
     if spec.adapter_type == "json":
         # Fail fast on a bad registration instead of degrading after minutes.
-        preflight_json_adapter(ObserveRequest(spec=spec, attempt=0), settings)
+        preflight_json_adapter(
+            ObserveRequest(spec=spec, attempt=0),
+            settings,
+            allow_builtin_fallback=allow_builtin,
+        )
+        observe_fn = lambda req, st: observe_json_adapter(  # noqa: E731
+            req, st, allow_builtin_fallback=allow_builtin
+        )
+    elif spec.adapter_type == "command":
+        observe_fn = observe_command
+    else:
+        observe_fn = observe
     return run_watch(
         spec,
         settings,
         output=sys.stdout,
         log=sys.stderr,
-        observe_fn=observe_command if spec.adapter_type == "command" else observe,
+        observe_fn=observe_fn,
+        json_output=bool(getattr(args, "json_output", False)),
     )
+
+
+def _resolve_monitor_id(states: list, query: str) -> str:
+    cleaned = query.strip()
+    if not cleaned:
+        raise RuntimeError("monitor_id must be a non-empty id or prefix")
+    if any(s.spec.monitor_id == cleaned for s in states):
+        return cleaned
+    matches = [
+        s.spec.monitor_id
+        for s in states
+        if s.spec.monitor_id.startswith(cleaned)
+        or s.spec.monitor_id.removeprefix("monitor:v1:").startswith(cleaned)
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise RuntimeError(f"ambiguous monitor id prefix {cleaned!r}: matches {len(matches)} monitors")
+    return cleaned
+
+
+def _cli_ls(show_all: bool, as_json: bool) -> None:
+    import asyncio
+
+    from .service import connect_temporal, list_monitor_states, monitor_view
+
+    async def _run() -> list[dict]:
+        client = await connect_temporal(Settings.from_env())
+        states = await list_monitor_states(client, running_only=not show_all)
+        return [await monitor_view(client, st) for st in states]
+
+    views = asyncio.run(_run())
+    if as_json:
+        _print(views)
+        return
+    if not views:
+        print("No active monitors." if not show_all else "No monitors found.")
+        return
+    header = f"{'ID':<14} {'ADAPTER':<15} {'SUBJECT':<26} {'LIFECYCLE':<10} {'OBS':<10} {'DELIVERY':<13} {'DEADLINE'}"
+    print(header)
+    print("-" * len(header))
+    for v in views:
+        spec = v.get("spec") or {}
+        mid = str(spec.get("monitor_id", "")).removeprefix("monitor:v1:")[:12]
+        adapter = str(spec.get("adapter_name", ""))[:14]
+        subject = str(spec.get("subject_id", ""))[:25]
+        lifecycle = str(v.get("lifecycle", ""))[:9]
+        obs = str(v.get("observation", ""))[:9]
+        delivery = str(v.get("delivery", ""))[:12]
+        deadline = str(spec.get("deadline_at", ""))[:19]
+        print(f"{mid:<14} {adapter:<15} {subject:<26} {lifecycle:<10} {obs:<10} {delivery:<13} {deadline}")
+
+
+def _cli_signal(monitor_id: str, signal_name: str) -> None:
+    import asyncio
+
+    from .service import (
+        connect_temporal,
+        list_monitor_states,
+        monitor_view,
+        signal_monitor,
+    )
+
+    async def _run() -> dict:
+        client = await connect_temporal(Settings.from_env())
+        states = await list_monitor_states(client, running_only=True)
+        resolved = _resolve_monitor_id(states, monitor_id)
+        updated = await signal_monitor(client, resolved, signal_name)
+        return await monitor_view(client, updated)
+
+    _print(asyncio.run(_run()))
+
+
+def _cli_self_test(as_json: bool) -> int:
+    import asyncio
+    import tempfile
+
+    from .adapters.json_exec import observe_json_adapter
+    from .backend import inspect_backend, worker_heartbeat_age
+    from .models import OBSERVATION_SUCCEEDED, ObserveRequest
+    from .presets import build_file_change_config
+    from .watch import WatchTarget, build_spec, parse_duration
+
+    settings = Settings.from_env()
+    checks: dict[str, object] = {}
+    ok = True
+
+    # 1. Built-in watch adapter smoke test (works on both macOS and Linux)
+    try:
+        settings.ensure_runtime_dirs()
+        with tempfile.TemporaryDirectory(dir=settings.adapter_runtime_dir) as tmp:
+            tmp_dir = Path(tmp)
+            (tmp_dir / "probe.ok").write_text("ok\n", encoding="utf-8")
+            spec = build_spec(
+                WatchTarget(
+                    "json",
+                    "file-change",
+                    "self-test",
+                    build_file_change_config(subject_id="self-test", path="probe.ok", mode="exists"),
+                ),
+                poll_interval_sec=5,
+                duration=parse_duration("1m"),
+                workspace_cwd=tmp_dir,
+            )
+            obs = observe_json_adapter(
+                ObserveRequest(spec=spec, attempt=1),
+                settings,
+                allow_builtin_fallback=True,
+            )
+            passed = obs.status == OBSERVATION_SUCCEEDED
+            checks["watch_adapter"] = {"ok": passed, "summary": obs.summary}
+            if not passed:
+                ok = False
+    except Exception as exc:
+        checks["watch_adapter"] = {"ok": False, "error": str(exc)}
+        ok = False
+
+    # 2. Durable Temporal backend check (if installed / running)
+    backend = inspect_backend(settings)
+    checks["backend"] = backend.to_dict()
+    checks["worker_heartbeat_age_sec"] = worker_heartbeat_age(settings)
+    if backend.ready:
+        try:
+            from .service import connect_temporal, list_monitor_states
+
+            async def _ping_temporal() -> int:
+                client = await connect_temporal(settings)
+                return len(await list_monitor_states(client, running_only=True))
+
+            active_count = asyncio.run(_ping_temporal())
+            checks["temporal_rpc"] = {"ok": True, "active_monitors": active_count}
+        except Exception as exc:
+            checks["temporal_rpc"] = {"ok": False, "error": str(exc)}
+            ok = False
+    else:
+        checks["temporal_rpc"] = {"ok": None, "detail": "durable backend not running (watch mode still works)"}
+
+    if as_json:
+        _print({"ok": ok, "checks": checks})
+    else:
+        print(f"watch adapter: {'OK' if checks['watch_adapter']['ok'] else 'FAIL'}")
+        if backend.ready:
+            rpc_ok = checks["temporal_rpc"]["ok"]
+            print(f"temporal rpc : {'OK' if rpc_ok else 'FAIL'} (active monitors: {checks['temporal_rpc'].get('active_monitors', '?')})")
+            hb = checks["worker_heartbeat_age_sec"]
+            hb_str = f"{hb:.1f}s" if isinstance(hb, (int, float)) else "unknown"
+            print(f"worker       : OK (heartbeat age: {hb_str})")
+        else:
+            print(f"durable stack: not running ({backend.detail}); foreground `rooster watch` is ready")
+    return 0 if ok else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -423,6 +647,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub.add_parser("status", help="show backend and installation status")
     sub.add_parser("doctor", help="alias for status")
+    ls_cmd = sub.add_parser("ls", help="list durable Temporal monitors")
+    ls_cmd.add_argument("--all", action="store_true", dest="show_all", help="include completed/closed monitors")
+    ls_cmd.add_argument("--json", action="store_true", dest="as_json", help="output JSON")
+    for sig_name, sig_help in (
+        ("pause", "pause a running durable monitor"),
+        ("resume", "resume a paused durable monitor"),
+        ("cancel", "cancel a running durable monitor"),
+    ):
+        sig_p = sub.add_parser(sig_name, help=sig_help)
+        sig_p.add_argument("monitor_id", help="full monitor_id or unique short prefix")
+    st_cmd = sub.add_parser("self-test", help="run a fast local E2E self-test")
+    st_cmd.add_argument("--json", action="store_true", dest="as_json", help="output JSON")
     sub.add_parser("enable", help="enable and start the durable backend")
     sub.add_parser("disable", help="durably stop the backend")
     sub.add_parser(
@@ -496,6 +732,8 @@ def build_parser() -> argparse.ArgumentParser:
             "github-actions",
             "process-exit",
             "endpoint-ready",
+            "git-ref",
+            "k8s-job",
         ],
     )
     initialize.add_argument("destination", type=Path)
@@ -555,6 +793,12 @@ def main() -> None:
                     "runtime_preflight": preflight_runtime(),
                 }
             )
+        elif args.command == "ls":
+            _cli_ls(show_all=args.show_all, as_json=args.as_json)
+        elif args.command in {"pause", "resume", "cancel"}:
+            _cli_signal(args.monitor_id, args.command)
+        elif args.command == "self-test":
+            raise SystemExit(_cli_self_test(as_json=args.as_json))
         elif args.command == "enable":
             enable_global()
             _print(installation_status())

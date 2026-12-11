@@ -10,11 +10,12 @@ monitor when the wait must survive the session, a restart or a sleep.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import IO, Any
@@ -27,6 +28,7 @@ from .ids import (
     make_monitor_id,
     validate_subject_id,
 )
+from .markers import event_marker
 from .models import (
     OBSERVATION_ANOMALY,
     OBSERVATION_CANCELLED,
@@ -225,6 +227,7 @@ def run_watch(
     observe_fn: Callable[[ObserveRequest, Settings], Observation] = observe,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], datetime] = utc_now,
+    json_output: bool = False,
 ) -> int:
     """Poll until a terminal, timeout or degraded state; print one event; exit."""
     deadline = _deadline(spec)
@@ -249,6 +252,7 @@ def run_watch(
                 "timeout",
                 output,
                 clock,
+                json_output=json_output,
             )
         attempt += 1
         observation = None
@@ -275,15 +279,20 @@ def run_watch(
                     "degraded",
                     output,
                     clock,
+                    json_output=json_output,
                 )
             sleep(_remaining(spec, consecutive_errors, deadline, clock))
             continue
         consecutive_errors = 0
         cursor = observation.cursor
         if observation.status == OBSERVATION_DEGRADED:
-            return _finish(spec, observation, "degraded", output, clock)
+            return _finish(
+                spec, observation, "degraded", output, clock, json_output=json_output
+            )
         if observation.status in TERMINAL_OBSERVATIONS:
-            return _finish(spec, observation, "terminal", output, clock)
+            return _finish(
+                spec, observation, "terminal", output, clock, json_output=json_output
+            )
         sleep(_remaining(spec, 0, deadline, clock))
 
 
@@ -306,6 +315,8 @@ def _finish(
     kind: str,
     output: IO[str],
     clock: Callable[[], datetime],
+    *,
+    json_output: bool = False,
 ) -> int:
     event = MonitorEvent(
         event_id=event_id(spec.monitor_id, 1, kind),
@@ -318,7 +329,12 @@ def _finish(
         source_url=observation.source_url,
         observed_at=clock().isoformat(),
     )
-    output.write(build_wake_prompt([event]) + "\n")
+    if json_output:
+        payload = asdict(event)
+        payload["marker"] = event_marker(event.event_id)
+        output.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
+    else:
+        output.write(build_wake_prompt([event]) + "\n")
     output.flush()
     if observation.status == OBSERVATION_SUCCEEDED:
         return EXIT_SUCCEEDED

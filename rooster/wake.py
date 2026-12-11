@@ -26,6 +26,7 @@ from .desktop_ipc import (
     DesktopIpcUnknown,
     desktop_queue_contains_message,
     enqueue_desktop_wake,
+    probe_desktop_ipc,
 )
 from .evidence import render_evidence
 from .ids import (
@@ -327,38 +328,58 @@ def deliver_wake_batch(batch: WakeBatch, settings: Settings) -> WakeDeliveryResu
             )
 
     desktop_fallback_detail = ""
-    try:
-        delivery = enqueue_desktop_wake(
-            batch.thread_id,
-            prompt,
-            batch.workspace_cwd,
-            queue_message_id,
-            settings,
-            steer=settings.codex_wake_mode == "steer",
-        )
-    except DesktopIpcUnknown as exc:
-        return WakeDeliveryResult(
-            DELIVERY_UNKNOWN,
-            "Desktop native queue may have accepted the message, or an active owner "
-            "prevented safe fallback; queue/history verification is required before "
-            f"retry: {redact_text(exc)}",
-        )
-    except DesktopIpcNoOwner as exc:
-        desktop_fallback_detail = redact_text(exc, limit=1000)
-    except DesktopIpcUnavailable as exc:
-        return WakeDeliveryResult(
-            DELIVERY_UNKNOWN,
-            f"Desktop ownership could not be established; fallback blocked: {redact_text(exc)}",
+    if settings.codex_wake_mode == "app-server":
+        probe = probe_desktop_ipc(settings, batch.thread_id)
+        if probe.owner_present is True:
+            return WakeDeliveryResult(
+                DELIVERY_UNKNOWN,
+                "active Codex Desktop writer owns this task; direct App Server "
+                "wake is blocked even in app-server mode",
+            )
+        if probe.owner_present is None and (
+            probe.socket_ready or settings.desktop_ipc_socket.exists()
+        ):
+            return WakeDeliveryResult(
+                DELIVERY_UNKNOWN,
+                "Codex Desktop IPC socket is present but task ownership is "
+                f"uncertain; direct App Server wake is blocked: {redact_text(probe.detail)}",
+            )
+        desktop_fallback_detail = (
+            "ROOSTER_CODEX_WAKE_MODE=app-server (no active Desktop owner)"
         )
     else:
-        if delivery.steered:
-            detail = (
-                f"Desktop steered message {delivery.message_id} into the active turn"
+        try:
+            delivery = enqueue_desktop_wake(
+                batch.thread_id,
+                prompt,
+                batch.workspace_cwd,
+                queue_message_id,
+                settings,
+                steer=settings.codex_wake_mode == "steer",
+            )
+        except DesktopIpcUnknown as exc:
+            return WakeDeliveryResult(
+                DELIVERY_UNKNOWN,
+                "Desktop native queue may have accepted the message, or an active owner "
+                "prevented safe fallback; queue/history verification is required before "
+                f"retry: {redact_text(exc)}",
+            )
+        except DesktopIpcNoOwner as exc:
+            desktop_fallback_detail = redact_text(exc, limit=1000)
+        except DesktopIpcUnavailable as exc:
+            return WakeDeliveryResult(
+                DELIVERY_UNKNOWN,
+                f"Desktop ownership could not be established; fallback blocked: {redact_text(exc)}",
             )
         else:
-            disposition = "already contained" if delivery.already_queued else "accepted"
-            detail = f"Desktop native queue {disposition} message {delivery.message_id}"
-        return WakeDeliveryResult(DELIVERY_DELIVERED, detail)
+            if delivery.steered:
+                detail = (
+                    f"Desktop steered message {delivery.message_id} into the active turn"
+                )
+            else:
+                disposition = "already contained" if delivery.already_queued else "accepted"
+                detail = f"Desktop native queue {disposition} message {delivery.message_id}"
+            return WakeDeliveryResult(DELIVERY_DELIVERED, detail)
 
     # An inherited flock outlives the activity and is released when its runner
     # exits. Unlike per-batch PID records it also covers a crash before recording.

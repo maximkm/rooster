@@ -1,0 +1,18 @@
+name: New Trigger Request
+description: Suggest a new built-in zero-dependency trigger template
+labels: ["enhancement"]
+body:
+  - type: input
+    id: source
+    attributes:
+      label: External Source
+      placeholder: e.g. Linear issue, GitLab MR, Slurm job, AWS Batch...
+    validations:
+      required: true
+  - type: textarea
+    id: events
+    attributes:
+      label: What events should wake the agent?
+      description: Pending states, terminal success/failure/cancel/anomaly conditions, and how auth works locally without storing secrets in config.
+    validations:
+      required: true

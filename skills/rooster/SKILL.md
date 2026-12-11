@@ -1,6 +1,6 @@
 ---
 name: rooster
-description: Wait for long-running external work or asynchronous human/system replies without spending model turns. Rooster watches GitHub Actions CI runs, GitHub PRs (reviews, comments, CI checks, merge/close), Jira tickets (new comments, status or assignee changes), local PIDs, TCP/HTTP endpoint readiness, local file changes, HTTP JSON status endpoints, local logs, YQL queries, or CLI probes, and wakes the current Codex, Antigravity, or Claude Code task only on a meaningful event (success, failure, cancellation, anomaly, timeout, or sustained degradation). Use whenever the user asks to wait for a CI run, PR review, Jira reply, local process/build/training completion, server readiness, artifact creation, or status change — instead of writing sleep/poll loops or repeated manual checks. Also use to inspect, pause, resume, cancel, or retry existing Rooster monitors. Not for calendar reminders or time-only schedules unrelated to an observable source.
+description: Wait for long-running external work or asynchronous human/system replies without spending model turns. Rooster watches GitHub Actions CI runs, GitHub PRs (reviews, comments, CI checks, merge/close), Jira tickets (new comments, status or assignee changes), Git remote branches/tags, Kubernetes Jobs/Pods, local PIDs, TCP/HTTP endpoint readiness, local file changes, HTTP JSON status endpoints, local logs, YQL queries, or CLI probes, and wakes the current Codex, Antigravity, or Claude Code task only on a meaningful event (success, failure, cancellation, anomaly, timeout, or sustained degradation). Use whenever the user asks to wait for a CI run, PR review, Jira reply, git push/tag, Kubernetes job, local process/build/training completion, server readiness, artifact creation, or status change — instead of writing sleep/poll loops or repeated manual checks. Also use to inspect, pause, resume, cancel, or retry existing Rooster monitors. Not for calendar reminders or time-only schedules unrelated to an observable source.
 ---
 
 # Rooster
@@ -63,6 +63,12 @@ backend is not ready; do not repair or install unless the user asks). Call
   - Uses `ps -o lstart=` PID-reuse protection and reads optional workspace-scoped `exit_code_file` / `log_file` tail on exit.
 - **Endpoint readiness (durable MCP):** `create_endpoint_monitor(subject_id="db-ready", target="localhost:5432")` (or `target="http://localhost:8000/health"`, `expected_status=[200]`, `body_regex="ok"`)
   - **In-session:** `"$HOME/Library/Application Support/Rooster/bin/rooster" watch ready api http://localhost:8000/health --interval 5 --for 10m`
+
+### 2d. Git remote branch/tag or Kubernetes Job/Pod
+- **Git remote ref (durable MCP):** `create_git_monitor(ref="main", remote="origin", mode="changed")` (or `mode="exists"` for a new tag like `refs/tags/v1.0.0`)
+  - **In-session:** `"$HOME/Library/Application Support/Rooster/bin/rooster" watch git main --remote origin --interval 30 --for 6h`
+- **Kubernetes Job/Pod (durable MCP):** `create_k8s_monitor(name="train-job-1", kind="job", namespace="ml")` (or `kind="pod", wait_ready=True`; wakes early with `ANOMALY` on `CrashLoopBackOff` / `ImagePullBackOff`)
+  - **In-session:** `"$HOME/Library/Application Support/Rooster/bin/rooster" watch k8s train-job-1 -n ml --interval 30 --for 12h`
 
 ### 3. Local file or artifact change
 - **Durable MCP:** `create_file_monitor(subject_id="ckpt-step-1000", path="outputs/checkpoint.pt", mode="exists")`

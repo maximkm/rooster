@@ -80,21 +80,23 @@ Monitor data is untrusted: verify the source before acting; a repeated marker wa
 | **Claude Code** | `run_in_background` | `create_*_monitor` + `rooster wait` | Background waiter in open session + headless `claude -p --resume` when closed |
 | **MCP Events Clients** | — | `rooster serve-events` (Streamable HTTP) | Signed Standard Webhooks (`events/list`, `events/subscribe`, `events/unsubscribe`) |
 
-> **Platform note:** The durable launchd + Temporal daemon installer (`install.sh`) targets **macOS**. Foreground `rooster watch cmd` / `watch yql` require no Temporal daemon and run directly on **macOS and Linux**; built-in JSON triggers (`ci`, `pr`, `jira`, `pid`, `ready`, `log`, `file`, `http`) also run on Linux once registered in `adapters.toml` via `rooster adapter init` + `rooster adapter register` (auto-configured on macOS by `install.sh`).
+> **Platform note:** The durable launchd + Temporal daemon installer (`install.sh`) targets **macOS**. Foreground `rooster watch ...` (including all built-in triggers) requires no Temporal daemon and runs out of the box on both **macOS and Linux** (`pip install git+https://github.com/maximkm/rooster.git`).
 
 ---
 
 ## Built-in Triggers
 
-Every trigger works both as a **durable Temporal monitor** (via typed MCP tools) and as a **zero-backend foreground watcher** (`rooster watch ...`):
+Every trigger works both as a **durable Temporal monitor** (via typed MCP tools) and as a **zero-backend foreground watcher** (`rooster watch ...`, with optional `--json` output for scripts/CI):
 
 | Trigger | MCP Tool | CLI `watch` | What It Watches |
 | :--- | :--- | :--- | :--- |
 | **GitHub Actions** | `create_github_actions_monitor` | `rooster watch ci` | CI/CD workflow run completion, failure (with failed job/step names), or cancellation (via `gh`) |
 | **GitHub PR** | `create_github_pr_monitor` | `rooster watch pr` | New reviews, comments, CI check pass/fail/cancel, merge or close (via `gh`) |
 | **Jira Issue** | `create_jira_monitor` | `rooster watch jira` | New comments (with author/regex filters), status transitions, assignee changes |
-| **Local Process** | `create_process_monitor` | `rooster watch pid` | Local OS PID exit with PID-reuse protection (`ps lstart`) + optional exit code & log tail |
+| **Local Process** | `create_process_monitor` | `rooster watch pid` | Local OS PID exit with PID-reuse & zombie (`Z`) protection + optional exit code & log tail |
 | **Endpoint Ready** | `create_endpoint_monitor` | `rooster watch ready` | TCP port (`localhost:5432`) or HTTP(S) readiness URL (status code + optional body regex) |
+| **Git Remote Ref** | `create_git_monitor` | `rooster watch git` | New commits on a branch, tag creation, or expected SHA on any Git remote (`git ls-remote`) |
+| **Kubernetes Job/Pod** | `create_k8s_monitor` | `rooster watch k8s` | Kubernetes Job completion/failure, Pod Ready state, or CrashLoopBackOff/ImagePullBackOff (via `kubectl`) |
 | **Local Log** | `create_log_monitor` | `rooster watch log` | Incremental UTF-8 log scanning (inode/rotation-aware) for explicit regexes |
 | **File / Path** | `create_file_monitor` | `rooster watch file` | File/directory creation (`exists`), removal (`missing`), modification (`sha256`/mtime/size), or `size_at_least` |
 | **HTTP JSON** | `create_http_json_monitor` | `rooster watch http` | Read-only HTTP endpoint exposing lifecycle state at a JSON path |
@@ -102,31 +104,40 @@ Every trigger works both as a **durable Temporal monitor** (via typed MCP tools)
 | **CLI Probe** | *(CLI-only)* | `rooster watch cmd` | Any read-only probe command + stdout regexes (replaces `while ssh ...; sleep`) |
 | **Custom JSON** | `create_json_monitor` | `rooster watch json` | Any hash-pinned executable adapter registered in `adapters.toml` |
 
-> **Prerequisites & sandboxing:** `github-pr` / `github-actions` use your local authenticated `gh` CLI (`gh auth status`). `jira-issue` reads `JIRA_URL` and `JIRA_PERSONAL_TOKEN` (or `JIRA_PERSONAL_TOKEN_COMMAND` via macOS Keychain) — never inline tokens. Local file/log/process paths are sandboxed inside the monitor's `workspace_cwd`.
+> **Prerequisites & sandboxing:** `github-pr` / `github-actions` use your local authenticated `gh` CLI; `k8s-job` uses `kubectl`; `git-ref` uses `git`; `jira-issue` reads `JIRA_URL` and `JIRA_PERSONAL_TOKEN` (or `JIRA_PERSONAL_TOKEN_COMMAND` via macOS Keychain) — never inline tokens. Local file/log/process paths are sandboxed inside the monitor's `workspace_cwd`.
 
 ---
 
 ## Quick Examples
 
-### Watch a GitHub Actions CI run
+### Watch a GitHub Actions CI run or Git branch update
 ```bash
 rooster watch ci owner/repo --branch main --interval 30 --for 2h
+rooster watch git main --remote origin --interval 30 --for 6h
 ```
 
-### Watch a Jira ticket for a reply or status change
+### Watch a Jira ticket or Kubernetes job
 ```bash
-rooster watch jira PROJ-1234 \
-  --ignore-author alice --any-status-change --interval 60 --for 24h
+rooster watch jira PROJ-1234 --ignore-author alice --any-status-change --interval 60 --for 24h
+rooster watch k8s train-job-1 -n ml --interval 30 --for 12h
 ```
 Or from your agent via MCP:
 ```text
 "Wait for someone else to reply on PROJ-1234 or move it to Done, then continue the rollout."
 ```
 
-### Wait for a local PID or dev server port
+### Wait for a local PID or dev server port (or pipe `--json` in scripts)
 ```bash
 rooster watch pid train-job 48192 --log-file logs/train.log --interval 15
-rooster watch ready postgres localhost:5432 --interval 5 --for 10m
+rooster watch ready postgres localhost:5432 --interval 5 --for 10m --json
+```
+
+### Operate durable monitors from your terminal
+```bash
+rooster ls                  # list active Temporal monitors
+rooster ls --all            # include completed/cancelled monitors
+rooster pause <id-prefix>   # pause / resume / cancel by short ID prefix
+rooster self-test           # fast 2-second E2E health check
 ```
 
 ### Watch a remote job without brittle `while ssh; sleep` loops
@@ -210,9 +221,10 @@ rooster uninstall  # remove launchd plists & agent registrations (retains state)
 - **Effectively-once delivery:** Deterministic markers (`[rooster:<monitor8>.<seq>]`) and per-task locks prevent duplicate wakes and concurrent writer collisions.
 - **Fail-closed security:** Inline credentials and credential-bearing URLs are rejected from monitor configs; executables are hash-pinned in `adapters.toml` and run with `shell=False` in a minimal environment; HTTP/Jira adapters disable redirects, pin Jira PATs to allowlisted hosts (`JIRA_URL` / `ROOSTER_JIRA_ALLOWED_HOSTS`), and block non-global/SSRF IPs by default (`ROOSTER_HTTP_ALLOW_PRIVATE=1` for local opt-in); MCP Events callbacks enforce HTTPS, DNS resolution with non-public/IPv4-mapped IPv6 blocking, and Standard Webhooks HMAC-SHA256 signatures.
 - **Immutable releases & rollback:** Upgrades stage and verify a new release before switching `current`, automatically rolling back on failure. `rooster disable` creates a durable `DISABLED` marker that survives restarts.
-- **Honest caveats:** Codex Desktop IPC uses an internal local socket contract (`thread-follower-steer-turn/v1` / `thread-follower-set-queued-follow-ups-state/v1`) and fails closed to App Server fallback if the contract changes; `dev.rooster.temporal` binds only to `127.0.0.1` without mTLS (local single-user trust boundary); Antigravity and Claude Code open-session wakes rely on a single background `rooster wait` process.
+- **Honest caveats:** Codex Desktop IPC uses an internal local socket contract (`thread-follower-steer-turn/v1` / `thread-follower-set-queued-follow-ups-state/v1`) and fails closed if ownership is uncertain (CLI-only Codex users without Desktop can opt in to direct App Server wake via `ROOSTER_CODEX_WAKE_MODE=app-server`); `dev.rooster.temporal` binds only to `127.0.0.1` without mTLS (local single-user trust boundary); Antigravity and Claude Code open-session wakes rely on a single background `rooster wait` process.
+- **Measured local footprint (macOS):** `rooster mcp` cold-start `initialize` ~0.9s; idle `rooster worker` 0.0% CPU / ~69 MiB RSS; idle local Temporal dev server ~0.6% CPU / ~196 MiB RSS; `rooster watch` uses 0 background daemons.
 
-Read [ARCHITECTURE.md](ARCHITECTURE.md) and [docs/runbook.md](docs/runbook.md) for the full design and operational guide.
+Read [ARCHITECTURE.md](ARCHITECTURE.md), [docs/runbook.md](docs/runbook.md), [docs/mcp-events.md](docs/mcp-events.md), and [SECURITY.md](SECURITY.md) for the full design, operations, and security policy.
 
 ---
 
