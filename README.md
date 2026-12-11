@@ -34,54 +34,54 @@ Zero model calls while waiting · Works with **Antigravity**, **Codex**, **Claud
 
 ## Quick Start
 
-### macOS — Full Durable Setup (Temporal + Agent MCP & Skills)
+Choose whichever is easier:
 
-Installs an immutable release under `~/Library/Application Support/Rooster`, sets up Temporal via `launchd`, and connects only the agents you choose (**Antigravity**, **Codex**, **Claude Code**):
+### Option 1 — One-line install (macOS)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/maximkm/rooster/main/install.sh | bash
 ```
 
-Prefer to inspect before running?
+### Option 2 — Ask your AI agent to install it
+
+Paste this into **Antigravity**, **Codex**, or **Claude Code**:
+
+```text
+Install Rooster from https://github.com/maximkm/rooster, connect it to this agent, and run `rooster self-test` to verify it works.
+```
+
+<details>
+<summary><b>More install options (Linux CLI, inspect script, flags, local clone, uninstall)</b></summary>
+
+**Inspect the installer before running:**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/maximkm/rooster/main/install.sh -o install.sh
 less install.sh && bash install.sh
 ```
 
-Check the installation (`rooster` is linked into `~/.local/bin/rooster` when that directory exists; otherwise use `"$HOME/Library/Application Support/Rooster/bin/rooster"`):
-
+**Non-interactive macOS install (choose specific agents / pinned tag):**
 ```bash
-rooster self-test
+curl -fsSL https://raw.githubusercontent.com/maximkm/rooster/v0.7.0/install.sh | bash -s -- --ref v0.7.0 --agents antigravity,claude
 ```
 
-### Linux & macOS — Lightweight CLI Only (`rooster watch`)
-
-No Temporal daemon required. Runs in the foreground and exits once with the event (in-session agent resumption depends on your host's background-command support):
-
+**Linux & macOS lightweight CLI only (`rooster watch`, no Temporal needed):**
 ```bash
 uv tool install git+https://github.com/maximkm/rooster.git   # or: pipx install git+...
 rooster watch ci owner/repo --branch main
 ```
 
-<details>
-<summary><b>Non-interactive flags, pinned ref, files touched, &amp; uninstall</b></summary>
-
-Connect specific agents without prompting (works cleanly on Macs without Codex):
-```bash
-curl -fsSL https://raw.githubusercontent.com/maximkm/rooster/v0.7.0/install.sh | bash -s -- --ref v0.7.0 --agents antigravity,claude
-```
-
-Install from a local clone:
+**Install from a local clone:**
 ```bash
 git clone https://github.com/maximkm/rooster.git && cd rooster
 ./install.sh --local --all
 ```
 
+**PATH note:** `install.sh` links `rooster` into `~/.local/bin/rooster` when that directory exists; otherwise run `"$HOME/Library/Application Support/Rooster/bin/rooster"`.
+
 **What `install.sh` touches:**
 - Release & SQLite state: `~/Library/Application Support/Rooster/`
 - Logs: `~/Library/Logs/Rooster/`
 - Background services: `~/Library/LaunchAgents/dev.rooster.{temporal,worker}.plist`
-- Optional CLI symlink: `~/.local/bin/rooster`
 - Selected agent configs only: `~/.gemini/config/mcp_config.json` + `~/.agents/skills/rooster` (Antigravity), `~/.codex/config.toml` + `~/.codex/skills/rooster` (Codex), `~/.claude.json` + `~/.claude/skills/rooster` (Claude Code).
 
 **Pause or uninstall cleanly:**
@@ -146,30 +146,13 @@ rooster watch ready postgres localhost:5432 --json
 
 ## How It Works
 
-Rooster separates lightweight foreground watching from durable Temporal-backed monitoring:
+<div align="center">
+  <img src="assets/rooster-architecture.png" alt="Rooster Architecture: Coding Agent -> Rooster Engine (watch & Temporal) -> External Sources -> Deduplicated Wake back to exact same chat" width="100%" />
+</div>
 
-```mermaid
-flowchart LR
-  Agent["Coding Agent\n(Antigravity · Codex · Claude)"]
-
-  subgraph Fast["In-session wait (macOS & Linux)"]
-    W["rooster watch"] --> Src1["External Source\n(CI · PR · Jira · PID · K8s · File)"]
-    Src1 -->|"exits once with event"| Agent
-  end
-
-  subgraph Durable["Durable wait (macOS Temporal)"]
-    MCP["Rooster MCP / MCP Events"] --> MW["MonitorWorkflow\n(resumes after sleep/restart)"]
-    MW --> Src2["Hash-pinned Adapter"]
-    Src2 -->|"event detected"| WD["WakeDispatcherWorkflow\n(coalesce + dedup)"]
-    WD -->|"deduplicated wake"| Agent
-  end
-
-  Agent -->|"background cmd"| W
-  Agent -->|"create_*_monitor"| MCP
-```
-
-- **When `rooster watch` is enough:** quick in-session waits where the chat stays open (runs on macOS & Linux, 0 background daemons).
-- **When durable Temporal monitoring helps:** long waits across hours, closed chats, app restarts, or laptop sleep (monitoring resumes automatically when your Mac wakes and delivers a deduplicated wake-up to the **same** conversation).
+1. **Arm:** Your agent calls a typed MCP tool (e.g. `create_jira_monitor`, `create_github_actions_monitor`) or starts `rooster watch` in the background, then stops polling.
+2. **Wait at 0 model calls:** Rooster observes the source outside the model — durable Temporal monitors automatically resume after laptop sleep or app restarts.
+3. **Wake the same chat:** When an event is detected, Rooster delivers one compact, deduplicated wake-up back to the **exact same conversation**.
 
 Manage durable monitors anytime from your terminal:
 ```bash
