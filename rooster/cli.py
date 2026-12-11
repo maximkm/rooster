@@ -527,7 +527,7 @@ def _cli_signal(monitor_id: str, signal_name: str) -> None:
     _print(asyncio.run(_run()))
 
 
-def _cli_self_test(as_json: bool) -> int:
+def _cli_self_test(as_json: bool, require_backend: bool = False) -> int:
     import asyncio
     import tempfile
 
@@ -580,8 +580,12 @@ def _cli_self_test(as_json: bool) -> int:
             from .service import connect_temporal, list_monitor_states
 
             async def _ping_temporal() -> int:
-                client = await connect_temporal(settings)
-                return len(await list_monitor_states(client, running_only=True))
+                client = await asyncio.wait_for(connect_temporal(settings), timeout=10)
+                return len(
+                    await asyncio.wait_for(
+                        list_monitor_states(client, running_only=True), timeout=10
+                    )
+                )
 
             active_count = asyncio.run(_ping_temporal())
             checks["temporal_rpc"] = {"ok": True, "active_monitors": active_count}
@@ -589,7 +593,12 @@ def _cli_self_test(as_json: bool) -> int:
             checks["temporal_rpc"] = {"ok": False, "error": str(exc)}
             ok = False
     else:
-        checks["temporal_rpc"] = {"ok": None, "detail": "durable backend not running (watch mode still works)"}
+        checks["temporal_rpc"] = {
+            "ok": False if require_backend else None,
+            "detail": "durable backend not running (watch mode still works)",
+        }
+        if require_backend:
+            ok = False
 
     if as_json:
         _print({"ok": ok, "checks": checks})
@@ -659,6 +668,12 @@ def build_parser() -> argparse.ArgumentParser:
         sig_p.add_argument("monitor_id", help="full monitor_id or unique short prefix")
     st_cmd = sub.add_parser("self-test", help="run a fast local E2E self-test")
     st_cmd.add_argument("--json", action="store_true", dest="as_json", help="output JSON")
+    st_cmd.add_argument(
+        "--require-backend",
+        action="store_true",
+        dest="require_backend",
+        help="fail if the durable Temporal backend is not running",
+    )
     sub.add_parser("enable", help="enable and start the durable backend")
     sub.add_parser("disable", help="durably stop the backend")
     sub.add_parser(
@@ -787,18 +802,22 @@ def main() -> None:
         elif args.command == "status":
             _print(installation_status())
         elif args.command == "doctor":
-            _print(
-                {
-                    "installation": installation_status(),
-                    "runtime_preflight": preflight_runtime(),
-                }
-            )
+            inst = installation_status()
+            pref = preflight_runtime()
+            _print({"installation": inst, "runtime_preflight": pref})
+            backend = inst.get("backend")
+            if not (isinstance(backend, dict) and backend.get("ready") is True):
+                raise SystemExit(1)
         elif args.command == "ls":
             _cli_ls(show_all=args.show_all, as_json=args.as_json)
         elif args.command in {"pause", "resume", "cancel"}:
             _cli_signal(args.monitor_id, args.command)
         elif args.command == "self-test":
-            raise SystemExit(_cli_self_test(as_json=args.as_json))
+            raise SystemExit(
+                _cli_self_test(
+                    as_json=args.as_json, require_backend=args.require_backend
+                )
+            )
         elif args.command == "enable":
             enable_global()
             _print(installation_status())

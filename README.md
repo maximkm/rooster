@@ -47,7 +47,7 @@ curl -fsSL https://raw.githubusercontent.com/maximkm/rooster/main/install.sh | b
 Paste this into **Antigravity**, **Codex**, or **Claude Code**:
 
 ```text
-Install Rooster from https://github.com/maximkm/rooster, connect it to this agent, and run `rooster self-test` to verify it works.
+Install Rooster from https://github.com/maximkm/rooster (use --agents <this-agent> on macOS, or uv/pipx CLI-only on Linux) and run `rooster self-test` to verify it works.
 ```
 
 <details>

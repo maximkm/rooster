@@ -222,7 +222,7 @@ if [[ -n "$LOCAL_DIR" ]]; then
 else
   info "Downloading Rooster ($REPO @ $REF)..."
   TARBALL="$TMP_DIR/rooster.tar.gz"
-  curl -fsSL "https://github.com/$REPO/archive/$REF.tar.gz" -o "$TARBALL" \
+  curl -fsSL --connect-timeout 15 --max-time 120 "https://github.com/$REPO/archive/$REF.tar.gz" -o "$TARBALL" \
     || die "Failed to download https://github.com/$REPO/archive/$REF.tar.gz"
   mkdir -p "$TMP_DIR/src"
   tar -xzf "$TARBALL" -C "$TMP_DIR/src" --strip-components=1
@@ -232,8 +232,8 @@ fi
 # 6. Build isolated bootstrap venv & install immutable release
 info "Building isolated bootstrap environment (this takes ~20-40s on first run)..."
 "$PYTHON_BIN" -m venv "$TMP_DIR/venv"
-"$TMP_DIR/venv/bin/python" -m pip install -q -r "$SRC_DIR/requirements.lock.txt"
-"$TMP_DIR/venv/bin/python" -m pip install -q --no-deps "$SRC_DIR"
+PIP_NO_INPUT=1 "$TMP_DIR/venv/bin/python" -m pip install --no-input -q -r "$SRC_DIR/requirements.lock.txt"
+PIP_NO_INPUT=1 "$TMP_DIR/venv/bin/python" -m pip install --no-input -q --no-deps "$SRC_DIR"
 
 info "Installing immutable Rooster release & Temporal launchd services..."
 INSTALL_FLAGS=(--source-root "$SRC_DIR")
@@ -243,21 +243,26 @@ fi
 "$TMP_DIR/venv/bin/python" -m rooster.cli install "${INSTALL_FLAGS[@]}" >/dev/null
 success "Core release & Temporal backend installed"
 
-# Optional PATH convenience symlink in ~/.local/bin
+# Ensure ~/.local/bin/rooster convenience symlink
+mkdir -p "$HOME/.local/bin" 2>/dev/null || true
 if [[ -d "$HOME/.local/bin" && -w "$HOME/.local/bin" ]]; then
   if [[ ! -e "$HOME/.local/bin/rooster" || -L "$HOME/.local/bin/rooster" ]]; then
     ln -sf "$LAUNCHER" "$HOME/.local/bin/rooster"
     success "Linked $HOME/.local/bin/rooster -> $LAUNCHER"
+  else
+    warn "$HOME/.local/bin/rooster already exists and is not a symlink — use \"$LAUNCHER\" directly"
   fi
 fi
 
 # 7. Register selected hosts
+HOST_ERRORS=0
 if [[ "$USE_ANTIGRAVITY" == "true" ]]; then
   info "Connecting Antigravity (Gemini)..."
   if AGY_ERR=$("$LAUNCHER" install-antigravity 2>&1 >/dev/null); then
     success "Antigravity connected (~/.gemini/config/mcp_config.json + ~/.agents/skills/rooster)"
   else
     warn "Antigravity registration failed: $AGY_ERR"
+    HOST_ERRORS=$((HOST_ERRORS + 1))
   fi
 fi
 
@@ -270,8 +275,13 @@ if [[ "$USE_CLAUDE" == "true" ]]; then
   if CLAUDE_ERR=$("$LAUNCHER" install-claude 2>&1 >/dev/null); then
     success "Claude Code connected (~/.claude.json + ~/.claude/skills/rooster)"
   else
-    warn "Claude Code registration skipped: ${CLAUDE_ERR:-run '\"$LAUNCHER\" install-claude' once 'claude' is in PATH}"
+    warn "Claude Code registration failed: ${CLAUDE_ERR:-'claude' CLI not found in PATH}"
+    HOST_ERRORS=$((HOST_ERRORS + 1))
   fi
+fi
+
+if [[ "$HOST_ERRORS" -gt 0 ]]; then
+  die "Rooster core installed, but $HOST_ERRORS selected agent connection(s) failed (see warnings above)."
 fi
 
 # 8. Final health check
@@ -280,7 +290,7 @@ info "Running health check (rooster doctor)..."
 if "$LAUNCHER" doctor >/dev/null; then
   success "Rooster is installed and ready!"
 else
-  warn "Rooster installed, but 'rooster doctor' reported warnings — run '\"$LAUNCHER\" doctor' for details."
+  die "Rooster installed, but 'rooster doctor' reported an unhealthy backend — run '\"$LAUNCHER\" doctor' for details."
 fi
 
 printf "\n%sNext steps:%s\n" "$BOLD" "$RESET"
